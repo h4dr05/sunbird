@@ -2726,6 +2726,14 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
    Some(d)
 }
 
+/// A plugin's image from `url`, `width` by `height` pixels.
+fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
+   let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
+   let mut image = gpui::image_any(url, px(width), px(height))?;
+   let mut wrap = gpui::raw_div()?;
+   gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+}
+
 /// `text` in `argb`, or without a color of its own when `None`, which takes
 /// the modal's, light or dark with Discord's theme.
 fn plain_text_div(text: &str, argb: Option<u32>, font_px: f32) -> Option<RawDiv> {
@@ -3246,7 +3254,8 @@ impl Tree<'_> {
             });
             Some(line)
          },
-         PageKind::Icon(IconSpec::Url(_)) | PageKind::Image { .. } => None,
+         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
+         PageKind::Image { url, width, height } => image_div(url, *width, *height),
       }
    }
 

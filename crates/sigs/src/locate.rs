@@ -22,6 +22,8 @@ pub mod dismiss_stack;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
+pub mod image;
+#[cfg(desktop_locators)]
 pub mod media_viewer;
 #[cfg(desktop_locators)]
 pub mod message;

@@ -295,6 +295,9 @@ pub mod layout {
    /// Bytes reserved for a `gpui::Svg`: its `Interactivity`, paths and
    /// transformation.
    pub const SVG_CAP: usize = 0x800;
+   /// Bytes reserved for a `gpui::Img`: its `Interactivity`, source and
+   /// image style.
+   pub const IMG_CAP: usize = 0x800;
    /// `gpui::AnyElement`, a boxed element and its vtable.
    pub const ANY_ELEMENT: usize = 0x20;
    /// `gpui::Entity<T>`: id, `Weak` and `TypeId`.

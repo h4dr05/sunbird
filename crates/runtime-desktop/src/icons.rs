@@ -91,10 +91,11 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Hooks Discord's asset loader during [`crate::prepare`], once
 /// [`gpui::locate_svg`] found the `Svg` builders.
-pub fn install(image: &Image<'static>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::svg_ready() {
       return;
    }
+   gpui::locate_img(ix);
    let found = if crate::X86_CODE {
       crate::located::get("desktop::asset_load", || desktop::asset_load(image))
    } else {

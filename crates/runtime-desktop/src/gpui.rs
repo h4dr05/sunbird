@@ -1639,6 +1639,113 @@ fn arm64_svg_builders(_image: &Image<'_>) -> Result<desktop::SvgBuilders, String
    Err("no arm64 Svg builders off macOS".to_owned())
 }
 
+/// GPUI's `Img` builders, resolved by [`locate_img`].
+struct ImgSymbols {
+   new:      ImgNewFn,
+   into_any: ImgIntoAnyFn,
+}
+
+type RawImg = Scratch<{ layout::IMG_CAP }>;
+type ImgNewFn = unsafe extern "C" fn(*mut RawImg, *const u8, usize) -> *mut RawImg;
+type ImgIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawImg) -> *mut RawAnyElement;
+
+static IMG: OnceLock<ImgSymbols> = OnceLock::new();
+
+/// Resolves the `Img` builders, after [`locate`].
+pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
+   let Some(sym) = SYMBOLS.get() else {
+      return;
+   };
+   let interactivity = sym.layout.div.interactivity_size;
+   let found = match crate::located::get("image::img_builders", || {
+      locate::image::img_builders(ix, interactivity)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("desktop gpui: {err}, images are not drawn");
+         return;
+      },
+   };
+   if found.size > layout::IMG_CAP {
+      log::warn!(
+         "desktop gpui: Img is {:#x} bytes, over {:#x}",
+         found.size,
+         layout::IMG_CAP
+      );
+      return;
+   }
+   let (new, into_any) = match img_entries(found.new, found.into_any) {
+      Ok(entries) => entries,
+      Err(err) => {
+         log::warn!("desktop gpui: {err}, images are not drawn");
+         return;
+      },
+   };
+   // SAFETY: decoded from Discord's calls drawing bundled images, which pass
+   // these Rust-ABI signatures.
+   let symbols = unsafe {
+      ImgSymbols {
+         new:      std::mem::transmute::<usize, ImgNewFn>(new),
+         into_any: std::mem::transmute::<usize, ImgIntoAnyFn>(into_any),
+      }
+   };
+   let _ = IMG.set(symbols);
+   log::info!("desktop gpui: resolved Img builders {found:x?}");
+}
+
+/// The entries the runtime calls, through a return slot thunk on arm64.
+#[cfg(arm64_desktop)]
+fn img_entries(new: usize, into_any: usize) -> Result<(usize, usize), String> {
+   let thunk = |addr: usize| {
+      phoenix_hook::image::sret_caller(addr).ok_or_else(|| "no memory for an Img thunk".to_owned())
+   };
+   Ok((thunk(new)?, thunk(into_any)?))
+}
+
+#[cfg(not(arm64_desktop))]
+#[expect(clippy::unnecessary_wraps, reason = "arm64 thunks can fail")]
+const fn img_entries(new: usize, into_any: usize) -> Result<(usize, usize), String> {
+   Ok((new, into_any))
+}
+
+/// An `img(source)` of `width` by `height` pixels, as an `AnyElement`. A
+/// source that parses as a URL is fetched by GPUI's HTTP client, anything else
+/// is read through Discord's asset loader.
+pub fn image_any(source: &str, width: f32, height: f32) -> Option<RawAnyElement> {
+   let sym = SYMBOLS.get()?;
+   let img = IMG.get()?;
+   // `Img` opens with an `Interactivity` like `Svg`, so its style box sits at
+   // the same offset.
+   let style_box = SVG.get()?.style_box;
+   let mut built = RawImg::zeroed();
+   // SAFETY: `img()` builds into a buffer that fits an `Img` and copies
+   // `source` into a string of its own.
+   unsafe { (img.new)(&raw mut built, source.as_ptr(), source.len()) };
+   // SAFETY: the `Img`'s boxed `StyleRefinement`, at the decoded offset.
+   let style = unsafe {
+      built
+         .as_mut_ptr()
+         .add(style_box)
+         .cast::<*mut u8>()
+         .read_unaligned()
+   };
+   if !style.is_null() {
+      let s = Style {
+         ptr: style,
+         at:  &sym.layout.style,
+      };
+      s.length(s.at.size[0], gpui_px(width));
+      s.length(s.at.size[1], gpui_px(height));
+      s.float(s.at.flex_shrink, 0.0);
+   }
+   let mut any = MaybeUninit::<RawAnyElement>::uninit();
+   // SAFETY: moves the `Img` into a 32-byte `AnyElement`.
+   unsafe {
+      (img.into_any)(any.as_mut_ptr(), &raw mut built);
+      Some(any.assume_init())
+   }
+}
+
 /// Whether icons can be drawn.
 pub fn svg_ready() -> bool {
    SVG.get().is_some() && SYMBOLS.get().is_some()

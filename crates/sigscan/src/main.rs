@@ -416,6 +416,14 @@ fn check(
          );
          report("asset loader", desktop::asset_load(image).map(at));
          report(
+            "img builders",
+            layouts
+               .as_ref()
+               .map_err(|_| "needs the layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
+         );
+         report(
             "icon names",
             desktop::icon_names(image).map(|names| format!("{} names", names.len())),
          );
@@ -692,6 +700,14 @@ fn check(
          report(
             "asset loader",
             phoenix_sigs::macos::asset_load(image).map(at),
+         );
+         report(
+            "img builders",
+            gpui_layout
+               .as_ref()
+               .map_err(|_| "needs gpui layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
          );
          report(
             "mouse down",

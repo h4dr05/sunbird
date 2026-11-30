@@ -339,7 +339,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
-   feature("icons", || icons::install(&image));
+   feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&image));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
