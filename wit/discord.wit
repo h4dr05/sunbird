@@ -54,6 +54,7 @@ interface discord-write {
    record write {
       method: write-method,
       path: string,
+      /// JSON, sent as `application/json`.
       body: option<string>,
    }
 

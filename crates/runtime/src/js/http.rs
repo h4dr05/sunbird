@@ -153,7 +153,7 @@ fn allow(
    method: &str,
    path: &str,
 ) -> rquickjs::Result<()> {
-   if permissions.allows(Permission::Discord) {
+   if permissions.allows(Permission::DiscordWrite) {
       return Ok(());
    }
    Err(Exception::throw_message(

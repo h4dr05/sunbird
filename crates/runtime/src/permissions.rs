@@ -29,7 +29,10 @@ use crate::banner;
 
 #[derive(Debug, flub::Error)]
 pub enum PermissionError {
-   #[error("@permissions: {0} is not one of gateway, discord, http, messages, hooks")]
+   #[error(
+      "@permissions: {0} is not one of gateway, rewrite, discord, discord-read, discord-write, \
+       http, messages, hooks"
+   )]
    Unknown(String),
 }
 
@@ -38,8 +41,13 @@ pub enum PermissionError {
 pub enum Permission {
    /// Every gateway event and the message cache.
    Gateway,
-   /// Any `phoenix.discord` request or interceptor, made as the user.
-   Discord,
+   /// Changing or dropping gateway events before Discord handles them.
+   Rewrite,
+   /// Discord API reads as the user, and seeing the client's own requests.
+   DiscordRead,
+   /// Discord API writes as the user, and changing the client's requests and
+   /// their responses.
+   DiscordWrite,
    /// `phoenix.fetch` to any host, and images and links from any host.
    Http,
    /// Reading and rewriting message and composer text.
@@ -54,7 +62,9 @@ impl Permission {
    pub const fn label(self) -> &'static str {
       match self {
          Self::Gateway => "Gateway events",
-         Self::Discord => "Discord API",
+         Self::Rewrite => "Event rewrites",
+         Self::DiscordRead => "Discord API reads",
+         Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
          Self::Messages => "Messages",
          Self::Hooks => "Hooks",
@@ -65,7 +75,9 @@ impl Permission {
    pub const fn summary(self) -> &'static str {
       match self {
          Self::Gateway => "every event and the message cache",
-         Self::Discord => "any request as you",
+         Self::Rewrite => "change or drop events",
+         Self::DiscordRead => "read anything as you",
+         Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
          Self::Hooks => "full access",
@@ -77,7 +89,9 @@ impl fmt::Display for Permission {
    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
       formatter.write_str(match self {
          Self::Gateway => "gateway",
-         Self::Discord => "discord",
+         Self::Rewrite => "rewrite",
+         Self::DiscordRead => "discord-read",
+         Self::DiscordWrite => "discord-write",
          Self::Http => "http",
          Self::Messages => "messages",
          Self::Hooks => "hooks",
@@ -91,7 +105,9 @@ impl FromStr for Permission {
    fn from_str(name: &str) -> Result<Self, Self::Err> {
       match name {
          "gateway" => Ok(Self::Gateway),
-         "discord" => Ok(Self::Discord),
+         "rewrite" => Ok(Self::Rewrite),
+         "discord-read" => Ok(Self::DiscordRead),
+         "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
          "hooks" => Ok(Self::Hooks),
@@ -114,7 +130,13 @@ impl FromStr for Permissions {
       for (key, value) in banner(source) {
          if key == "permissions" {
             for name in value.split_whitespace() {
-               declared.insert(name.parse()?);
+               match name {
+                  "gateway" => declared.extend([Permission::Gateway, Permission::Rewrite]),
+                  "discord" => declared.extend([Permission::DiscordRead, Permission::DiscordWrite]),
+                  _ => {
+                     declared.insert(name.parse()?);
+                  },
+               }
             }
          }
       }
