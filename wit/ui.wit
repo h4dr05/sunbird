@@ -1,0 +1,146 @@
+package sunbird:plugin@0.1.0;
+
+/// Handlers name the node, list or decorator that fired by the `tag` it was created with.
+interface ui {
+   use types.{icon, rgb, snowflake, place};
+
+   enum space { none, xs, sm, md, lg, xl }
+   enum align { start, center, end, stretch }
+   enum text-style { body, muted, heading, label, code }
+   enum button-style { primary, secondary, ghost, pill, icon, danger }
+   enum input-style { plain, search }
+
+   record stack {
+      gap: space,
+      align: align,
+      wrap: bool,
+   }
+
+   record text {
+      value: string,
+      style: text-style,
+      color: option<rgb>,
+   }
+
+   record button {
+      label: string,
+      icon: option<icon>,
+      style: button-style,
+      active: bool,
+      disabled: bool,
+   }
+
+   /// The host owns the text, so `initial` only applies at creation and `node.set-input` overrides it.
+   record input {
+      initial: string,
+      placeholder: string,
+      style: input-style,
+      multiline: bool,
+   }
+
+   record scroll {
+      max-height: option<u32>,
+      columns: u8,
+   }
+
+   record image {
+      url: string,
+      width: u32,
+      height: u32,
+   }
+
+   record toggle {
+      label: string,
+      on: bool,
+   }
+
+   variant component {
+      row(stack),
+      column(stack),
+      text(text),
+      button(button),
+      input(input),
+      scroll(scroll),
+      image(image),
+      icon(icon),
+      toggle(toggle),
+      divider,
+   }
+
+   enum ui-error {
+      not-on-this-platform,
+      not-found-in-this-build,
+      /// A link or image host the plugin has no grant for.
+      refused,
+      /// `update` with a different kind of component than the node was made with.
+      wrong-kind,
+      /// The platform tried and the OS refused, for example a clipboard in use.
+      failed,
+   }
+
+   /// Rows are asked for through `ui-handler.render-row` as they scroll into view.
+   resource virtual-list {
+      constructor(tag: u32, count: u32, row-height: u32);
+      set-count: func(count: u32);
+      refresh: func();
+   }
+
+   /// A node stays on screen while it is in a mounted tree, whether or not the plugin keeps its
+   /// handle. Changes made during one guest call reach the screen together when it returns.
+   resource node {
+      create: static func(tag: u32, component: component) -> result<node, ui-error>;
+      %list: static func(tag: u32, rows: borrow<virtual-list>) -> node;
+      update: func(component: component) -> result<_, ui-error>;
+      insert: func(child: borrow<node>, before: option<borrow<node>>);
+      remove: func(child: borrow<node>);
+      set-input: func(text: string);
+   }
+
+   enum slot { composer-actions, header-actions, server-list, settings-page }
+   enum decoration { message-content, message-header, member-name }
+
+   /// Dropping it takes the UI down.
+   resource mounted;
+
+   /// Rendered per item through `ui-handler.render`, cached until `invalidate`.
+   resource decorator {
+      invalidate: func(id: option<snowflake>);
+   }
+
+   mount: func(slot: slot, root: borrow<node>) -> result<mounted, ui-error>;
+   /// Closing it sends `dismissed` to `root`.
+   popout: func(anchor: borrow<node>, root: borrow<node>) -> result<mounted, ui-error>;
+   sheet: func(title: string, root: borrow<node>) -> mounted;
+   decorate: func(tag: u32, where: decoration, priority: s32) -> result<decorator, ui-error>;
+
+   /// The channel open on screen, which composer and header buttons act on.
+   current-place: func() -> place;
+   /// Types `text` at the cursor in the open channel's message box.
+   insert-composer: func(text: string) -> result<_, ui-error>;
+   toast: func(text: string);
+   copy: func(text: string);
+   open-url: func(url: string) -> result<_, ui-error>;
+}
+
+interface ui-handler {
+   use types.{snowflake, place};
+   use ui.{node};
+
+   variant event {
+      press,
+      input(string),
+      submit(string),
+      toggled(bool),
+      dismissed,
+   }
+
+   record item {
+      place: place,
+      id: snowflake,
+      author: option<snowflake>,
+   }
+
+   on-event: async func(tag: u32, event: event, place: place);
+   render: func(tag: u32, item: item) -> option<node>;
+   render-row: func(tag: u32, index: u32) -> node;
+}

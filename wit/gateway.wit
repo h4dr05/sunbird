@@ -1,0 +1,79 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `gateway` grant.
+interface gateway {
+   use types.{snowflake};
+
+   /// Events the SDK types. A build missing one refuses it at `subscribe`.
+   enum event {
+      ready,
+      user-update,
+      message-create,
+      message-update,
+      message-delete,
+      message-delete-bulk,
+      guild-create,
+      guild-emojis-update,
+   }
+
+   record filter {
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      author: option<snowflake>,
+   }
+
+   enum gateway-error {
+      not-in-this-build,
+      bad-json,
+      too-late,
+      /// It would point Discord at a host the plugin has no grant for.
+      refused,
+   }
+
+   /// Parsed once by the host and shared by every plugin it reaches.
+   resource payload {
+      /// None for an event taken through `subscribe-raw`.
+      event: func() -> option<event>;
+      id: func() -> option<snowflake>;
+      channel: func() -> option<snowflake>;
+      guild: func() -> option<snowflake>;
+      author: func() -> option<snowflake>;
+      content: func() -> option<string>;
+      raw-json: func() -> string;
+   }
+
+   resource subscription;
+
+   /// Runs after Discord's handler.
+   subscribe: func(tag: u32, event: event, filter: filter) -> result<subscription, gateway-error>;
+   /// Any event in the running build's registry, by its dispatch name.
+   subscribe-raw: func(tag: u32, name: string, filter: filter) -> result<subscription, gateway-error>;
+}
+
+interface gateway-handler {
+   use gateway.{payload};
+
+   on-event: async func(tag: u32, payload: borrow<payload>);
+}
+
+/// Needs the `rewrite` grant.
+interface rewrite {
+   use gateway.{event, filter, gateway-error, payload, subscription};
+
+   /// Runs before Discord's handler.
+   intercept: func(tag: u32, event: event, filter: filter) -> result<subscription, gateway-error>;
+   intercept-raw: func(tag: u32, name: string, filter: filter) -> result<subscription, gateway-error>;
+   /// Only during `rewrite-handler.on-event`, else `too-late`.
+   set-content: func(payload: borrow<payload>, text: string) -> result<_, gateway-error>;
+   set-raw-json: func(payload: borrow<payload>, json: string) -> result<_, gateway-error>;
+   /// Feeds Discord's handler a payload no plugin sees, before its next event.
+   enqueue: func(event: event, json: string) -> result<_, gateway-error>;
+}
+
+interface rewrite-handler {
+   use gateway.{payload};
+
+   enum verdict { keep, drop }
+
+   on-event: func(tag: u32, payload: borrow<payload>) -> verdict;
+}

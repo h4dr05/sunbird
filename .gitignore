@@ -44,6 +44,9 @@
 !docs/phoenix-*.json
 !docs/phoenix-*.md
 
+!wit/
+!wit/*.wit
+
 !frida/
 !frida/*.js
 !frida/*.mjs

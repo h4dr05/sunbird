@@ -1,0 +1,26 @@
+package sunbird:plugin@0.1.0;
+
+interface commands {
+   use types.{icon};
+
+   enum command-error { not-on-this-platform, taken }
+
+   resource command;
+
+   /// Dropping the handle unregisters it.
+   register: func(tag: u32, name: string, description: string, icon: option<icon>) -> result<command, command-error>;
+}
+
+interface commands-handler {
+   use types.{place};
+
+   variant outcome {
+      none,
+      /// Shown only to the user.
+      reply(string),
+      /// Sent as the user, with the same link checks as any rewrite.
+      send(string),
+   }
+
+   run: async func(tag: u32, args: string, place: place) -> outcome;
+}

@@ -1,0 +1,21 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `messages` grant.
+interface messages {
+   resource send-hook;
+
+   hook-send: func(tag: u32) -> send-hook;
+}
+
+interface messages-handler {
+   use types.{place};
+
+   variant verdict {
+      keep,
+      drop,
+      replace(string),
+   }
+
+   /// A `replace` gets the same link checks as any rewrite.
+   on-send: func(tag: u32, text: string, place: place) -> verdict;
+}

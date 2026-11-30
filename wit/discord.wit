@@ -1,0 +1,76 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `discord-read` grant. Requests go out as the user, through the client's own session.
+interface discord {
+   enum method { get, post, put, patch, delete }
+
+   record request {
+      method: method,
+      /// Relative to the API base, like `/users/@me`.
+      path: string,
+      body: option<string>,
+   }
+
+   record response {
+      status: u16,
+      body: string,
+   }
+
+   enum request-error {
+      no-session-yet,
+      /// Not a path under the API base.
+      bad-path,
+      network,
+   }
+
+   record route {
+      method: option<method>,
+      prefix: option<string>,
+      suffix: option<string>,
+      contains: option<string>,
+   }
+
+   /// Dropping it stops the calls. No interceptor sees `/auth/*` or `/oauth2/*`, whose bodies carry
+   /// passwords, MFA codes and tokens.
+   resource interceptor;
+
+   get: async func(path: string) -> result<response, request-error>;
+   /// Sees the client's own requests and their responses without changing them.
+   observe: func(tag: u32, route: route) -> interceptor;
+}
+
+interface discord-handler {
+   use discord.{request, response};
+
+   on-response: async func(tag: u32, request: request, response: response);
+}
+
+/// Needs the `discord-write` grant.
+interface discord-write {
+   use discord.{interceptor, request-error, response, route};
+
+   enum write-method { post, put, patch, delete }
+
+   record write {
+      method: write-method,
+      path: string,
+      body: option<string>,
+   }
+
+   send: async func(request: write) -> result<response, request-error>;
+   intercept-requests: func(tag: u32, route: route) -> interceptor;
+   intercept-responses: func(tag: u32, route: route) -> interceptor;
+}
+
+interface discord-write-handler {
+   use discord.{request, response};
+
+   variant request-verdict {
+      keep,
+      drop,
+      body(string),
+   }
+
+   on-request: func(tag: u32, request: request) -> request-verdict;
+   on-response: async func(tag: u32, request: request, response: response) -> option<response>;
+}

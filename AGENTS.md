@@ -12,7 +12,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 - Real accounts: never send account-mutating requests (friend adds, settings PATCHes, guild joins) to test something. Test `phoenix.discord` writes against paths that return 404, and never inject fake messages into real channels.
 - Signing: every APK from the patcher CLI, the site, or the in-app updater is signed with `crates/patcher/keys/` (linked by the runtime through patcher), v3 only, with the rotation proof from the old Valenced test key so builds install over each other without losing login. Never add the old private key; read `keys/README.md` before touching signing.
 - Plugin API lives in Rust: UI ops, patch targets, settings pages, stores, and HTTP live in the crates and reach plugins through `phoenix`. Plugins stay thin TypeScript with no JS prelude in the runtime.
-- Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files.
+- Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files. The one exception is `enum event` in `wit/gateway.wit`, the events whose payloads the SDK types. The host still checks each against the live registry when a plugin subscribes, and `subscribe-raw` reaches the rest by registry name.
 - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
 - Test on a device before pushing: a clean build proves nothing about the bridge.
 
@@ -40,6 +40,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 | `crates/wire` | Tagged values and bridge frames (`HostCall`, `DispatchEvent`). |
 | `crates/hook` | Image scanner, `swap_words`, and every inline hook through ShadowHook (`sunhook-sys`) on Android ARM, Windows and Linux x86-64, and macOS arm64. It runs in unique mode, so a second hook on one function (including `phoenix.native.hook`) is refused. |
 | `crates/sigs`, `crates/sigscan` | Gateway registry walk, handler ABI, and binary locators (`desktop.rs`, `mobile.rs`, `macos.rs`). `sigscan` dumps a library's registry, runs `check` (every locator for that platform, exit 1 on a miss), and looks up strings, refs, and disassembly. |
+| `wit/` | `sunbird:plugin` WIT package for wasm plugins. Each grant is an interface, and a plugin includes the `with-*` world for each grant it needs, so its component imports list its grants. |
 | `crates/patcher` | Patches and signs split APKs as a library and CLI (merged single APK or individually signed splits). |
 | `crates/patcher-web` | `crates/patcher` compiled to wasm for the site. |
 | `crates/stand-in*` | Fake gateway library and demo to test hooks without Discord. |

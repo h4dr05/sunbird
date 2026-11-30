@@ -1,0 +1,58 @@
+package sunbird:plugin@0.1.0;
+
+interface lifecycle {
+   init: async func() -> result<_, string>;
+}
+
+/// Every plugin. A plugin adds a grant by including its world, so its imports are its grants.
+world base {
+   import host;
+   import log;
+   import storage;
+   import settings;
+   import ui;
+   import commands;
+   export lifecycle;
+   export settings-handler;
+   export ui-handler;
+   export commands-handler;
+}
+
+world with-gateway {
+   import gateway;
+   export gateway-handler;
+}
+
+world with-rewrite {
+   include with-gateway;
+   import rewrite;
+   export rewrite-handler;
+}
+
+world with-discord-read {
+   import discord;
+   export discord-handler;
+}
+
+world with-discord-write {
+   include with-discord-read;
+   import discord-write;
+   export discord-write-handler;
+}
+
+world with-http {
+   import http;
+}
+
+world with-messages {
+   import messages;
+   export messages-handler;
+}
+
+world plugin {
+   include base;
+   include with-rewrite;
+   include with-discord-write;
+   include with-http;
+   include with-messages;
+}
