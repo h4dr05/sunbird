@@ -1,0 +1,58 @@
+[workspace]
+members  = [
+  "anonymise-file-names",
+  "blur-nsfw",
+  "clear-urls",
+  "collapse-channels",
+  "dearrow",
+  "desktop-themes",
+  "disable-call-idle",
+  "example",
+  "fakenitro",
+  "fix-embeds",
+  "font-changer",
+  "global-badges",
+  "hide-composer-buttons",
+  "member-count",
+  "message-latency",
+  "message-logger",
+  "no-blocked-messages",
+  "no-haptics",
+  "no-pending-count",
+  "no-profile-themes",
+  "no-reply-mention",
+  "permissions-viewer",
+  "platform-indicators",
+  "read-all",
+  "relationship-notifier",
+  "reverse-image-search",
+  "reviewdb",
+  "send-and-forget",
+  "show-timeout-duration",
+  "silent-message-toggle",
+  "silent-typing",
+  "spoiler-mode",
+  "spotify-tweaks",
+  "taptap",
+  "text-replace",
+  "translate",
+  "typing-indicator",
+  "view-icons",
+  "view-raw",
+  "who-reacted",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+sunbird-sdk = { path = "../crates/sdk" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = "z"
+panic         = "abort"
+strip         = true

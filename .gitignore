@@ -59,9 +59,15 @@
 
 !plugins/
 !plugins/*/
+!plugins/.cargo/config.toml
+!plugins/rust-toolchain.toml
+!plugins/Cargo.lock
+!plugins/Cargo.toml
+!plugins/*/Cargo.toml
 !plugins/*/manifest.ts
 !plugins/*/src/
 !plugins/*/src/**/
+!plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
 !plugins/tsconfig.json
 
