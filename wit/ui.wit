@@ -76,20 +76,29 @@ interface ui {
       wrong-kind,
       /// The platform tried and the OS refused, for example a clipboard in use.
       failed,
+      /// An argument the host can't use, like a shortcut without ctrl or alt.
+      invalid,
    }
 
-   /// Rows are asked for through `ui-handler.render-row` as they scroll into view.
-   resource virtual-list {
-      constructor(tag: u32, count: u32, row-height: u32);
-      set-count: func(count: u32);
-      refresh: func();
+   /// A letter or digit `key` held with modifiers. It needs `ctrl` or `alt`, or it would take
+   /// typed text.
+   record shortcut {
+      key: string,
+      ctrl: bool,
+      shift: bool,
+      alt: bool,
+   }
+
+   /// What a double tap on a message starts.
+   enum gesture {
+      reply,
+      edit,
    }
 
    /// A node stays on screen while it is in a mounted tree, whether or not the plugin keeps its
    /// handle. Changes made during one guest call reach the screen together when it returns.
    resource node {
       create: static func(tag: u32, component: component) -> result<node, ui-error>;
-      %list: static func(tag: u32, rows: borrow<virtual-list>) -> node;
       update: func(component: component) -> result<_, ui-error>;
       insert: func(child: borrow<node>, before: option<borrow<node>>);
       remove: func(child: borrow<node>);
@@ -97,34 +106,139 @@ interface ui {
    }
 
    enum slot { composer-actions, header-actions, server-list, settings-page }
-   enum decoration { message-content, message-header, member-name }
+
+   /// 0xAARRGGBB.
+   type argb = u32;
+
+   record frames {
+      svgs: list<string>,
+      frame-ms: u32,
+   }
+
+   variant glyph-art {
+      svg(string),
+      /// Up to 60, looped. Desktop animates them in channel decorations and shows the frame due
+      /// elsewhere.
+      frames(frames),
+   }
+
+   /// An icon a decoration draws, its shape filled with `color`. Phones draw no SVG and show
+   /// `uri` (PNG, WebP or `data:`) as it is.
+   record glyph {
+      art: glyph-art,
+      color: option<argb>,
+      uri: option<string>,
+   }
+
+   /// One run of a decoration. `icons` show where the client draws icons (member, author and
+   /// channel decorations, server tooltips), and `text` elsewhere.
+   record piece {
+      text: string,
+      color: option<argb>,
+      icons: list<glyph>,
+   }
+
+   /// What a decorator draws for one item. Server tooltips draw the pieces side by side, and
+   /// other places join them into one run.
+   record rendered {
+      pieces: list<piece>,
+      /// Under a message's content, also the color of its author and text.
+      tint: option<argb>,
+   }
+
+   /// Where a decorator draws, and what its items' `id` names.
+   enum decoration {
+      /// A line under a message's content. The id is the message's.
+      message-content,
+      /// After a message's timestamp, on phones. Desktop draws it under the content.
+      message-header,
+      /// After a name in the member and DM lists. The id is the user's.
+      member-name,
+      /// After the author's name in message headers. The id is the user's.
+      author-name,
+      /// Before a channel's name in the channel list, on Desktop. The id is the channel's.
+      channel-start,
+      /// At the channel row's end, on Desktop.
+      channel-end,
+      /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
+      server-tooltip,
+   }
 
    /// Dropping it takes the UI down.
    resource mounted;
 
-   /// Rendered per item through `ui-handler.render`, cached until `invalidate`.
+   /// Draws through `ui-handler.render` per item, kept until `invalidate`. Dropping it takes its
+   /// drawings down.
    resource decorator {
+      /// Asks again for `id`, or for every item without one.
       invalidate: func(id: option<snowflake>);
    }
 
+   /// A row in a menu or a picker.
+   record choice {
+      label: string,
+      icon: option<icon>,
+      danger: bool,
+   }
+
+   /// A row in the message long-press menu, above Delete. The menu closes on press.
+   record message-action {
+      row: choice,
+      priority: s32,
+      /// Asks `ui-handler.action-visible` for each message the menu opens on.
+      conditional: bool,
+      /// Makes the row a submenu on Desktop. Phones show `row` alone and press it.
+      children: list<choice>,
+   }
+
+   /// Dropping it takes the row down.
+   resource action;
+
+   /// A tab of its own on profiles. Its tag gets `opened(user)` when a profile shows it, and the
+   /// plugin answers with `show`. Desktop has no profile tabs, so it adds a message action that
+   /// opens the tab for the message's author as a page.
+   resource profile-tab {
+      /// `root` and everything under it as the tab's page on `user`'s profile, redrawn as nodes
+      /// change.
+      show: func(user: snowflake, root: borrow<node>) -> result<mounted, ui-error>;
+   }
+
    mount: func(slot: slot, root: borrow<node>) -> result<mounted, ui-error>;
-   /// Closing it sends `dismissed` to `root`.
-   popout: func(anchor: borrow<node>, root: borrow<node>) -> result<mounted, ui-error>;
-   sheet: func(title: string, root: borrow<node>) -> mounted;
+   /// `root` and everything under it as a page of its own, redrawn as nodes change. The root's
+   /// tag gets `dismissed` when the user closes it.
+   open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
    decorate: func(tag: u32, where: decoration, priority: s32) -> result<decorator, ui-error>;
+   add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
+   /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
+   /// Desktop draws none.
+   add-profile-section: func(tag: u32, title: string, priority: s32) -> result<decorator, ui-error>;
+   /// Without `message`, a list of `options` like Discord's message menu. With it, a dialog
+   /// with the text and up to three buttons, the first the main one. The index picked, or
+   /// `none` when dismissed.
+   choose: async func(title: option<string>, message: option<string>, options: list<choice>) -> option<u32>;
 
    /// The channel open on screen, which composer and header buttons act on.
    current-place: func() -> place;
    /// Types `text` at the cursor in the open channel's message box.
    insert-composer: func(text: string) -> result<_, ui-error>;
+   /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
+   /// never sees. Desktop only.
+   add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   /// Asks `ui-handler.double-tapped` on each double tap on a message (double click on Desktop).
+   add-double-tap: func(tag: u32) -> result<mounted, ui-error>;
    toast: func(text: string);
+   /// A banner inside Discord naming the plugin, or a system notification where Discord shows
+   /// none. It closes after a few seconds unless `sticky`.
+   notify: func(title: string, body: option<string>, sticky: bool);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
 }
 
 interface ui-handler {
    use types.{snowflake, place};
-   use ui.{node};
+   use ui.{rendered, gesture};
+   use entities.{message};
 
    variant event {
       press,
@@ -132,15 +246,18 @@ interface ui-handler {
       submit(string),
       toggled(bool),
       dismissed,
-   }
-
-   record item {
-      place: place,
-      id: snowflake,
-      author: option<snowflake>,
+      /// A profile tab opened on the user's profile.
+      opened(snowflake),
    }
 
    on-event: async func(tag: u32, event: event, place: place);
-   render: func(tag: u32, item: item) -> option<node>;
-   render-row: func(tag: u32, index: u32) -> node;
+   /// Runs off Discord's UI threads but blocks a drawing worker, so it answers from what the plugin
+   /// already knows and calls `decorator.invalidate` once it learns more.
+   render: func(tag: u32, id: snowflake) -> option<rendered>;
+   /// Whether `conditional` action `tag` shows for `message`, asked as its menu opens.
+   action-visible: func(tag: u32, message: borrow<message>) -> bool;
+   /// `child` is the index of the submenu row pressed, if one was.
+   on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
+   /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
+   double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
 }

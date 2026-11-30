@@ -30,6 +30,7 @@ use crate::jvm::{
    env,
    jni,
    method,
+   on_thread_stack,
    read_bytes,
    read_string,
    signature,
@@ -51,6 +52,10 @@ const FIELD_BLOB: jint = 4;
 
 /// Runs `sql` with `args` bound to its `?`s.
 pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+   on_thread_stack(|| query_here(database, sql, args)).unwrap_or(Err(JniError::NoVm.into()))
+}
+
+fn query_here(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
    let env = env().ok_or(JniError::NoVm)?;
    // SAFETY: `env` belongs to this thread, and every call below passes
    // references made on it with the argument types its signature names.

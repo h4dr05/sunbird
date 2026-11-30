@@ -3,6 +3,8 @@ package sunbird:plugin@0.1.0;
 /// Needs the `gateway` grant.
 interface gateway {
    use types.{snowflake};
+   use entities.{channel, message};
+   use json.{value};
 
    /// Events the SDK types. A build missing one refuses it at `subscribe`.
    enum event {
@@ -39,7 +41,12 @@ interface gateway {
       guild: func() -> option<snowflake>;
       author: func() -> option<snowflake>;
       content: func() -> option<string>;
-      raw-json: func() -> string;
+      /// The message a message event carries.
+      message: func() -> option<message>;
+      /// The channels the event carries: a channel event's own, a guild's, and READY's guilds' and
+      /// private channels.
+      channels: func() -> list<channel>;
+      json: func() -> value;
    }
 
    resource subscription;
@@ -48,6 +55,26 @@ interface gateway {
    subscribe: func(tag: u32, event: event, filter: filter) -> result<subscription, gateway-error>;
    /// Any event in the running build's registry, by its dispatch name.
    subscribe-raw: func(tag: u32, name: string, filter: filter) -> result<subscription, gateway-error>;
+}
+
+/// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.
+interface stores {
+   variant cell {
+      null,
+      integer(s64),
+      real(f64),
+      text(string),
+      blob(list<u8>),
+   }
+
+   record rows {
+      columns: list<string>,
+      /// Each row's cells, in `columns` order.
+      rows: list<list<cell>>,
+   }
+
+   /// `args` bind to `?` as text.
+   sql: async func(query: string, args: list<string>) -> result<rows, string>;
 }
 
 interface gateway-handler {
@@ -59,6 +86,7 @@ interface gateway-handler {
 /// Needs the `rewrite` grant.
 interface rewrite {
    use gateway.{event, filter, gateway-error, payload, subscription};
+   use entities.{message};
 
    /// Runs before Discord's handler.
    intercept: func(tag: u32, event: event, filter: filter) -> result<subscription, gateway-error>;
@@ -68,6 +96,8 @@ interface rewrite {
    set-raw-json: func(payload: borrow<payload>, json: string) -> result<_, gateway-error>;
    /// Feeds Discord's handler a payload no plugin sees, before its next event.
    enqueue: func(event: event, json: string) -> result<_, gateway-error>;
+   /// Feeds Discord's handler a MESSAGE_UPDATE carrying `message` as it is now, edits included.
+   enqueue-update: func(message: borrow<message>) -> result<_, gateway-error>;
 }
 
 interface rewrite-handler {

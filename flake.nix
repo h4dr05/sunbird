@@ -53,6 +53,7 @@
             packages = [
               toolchain
               android.sdk
+              pkgs.binaryen
               pkgs.cargo-ndk
               pkgs.esbuild
               pkgs.jdk_headless

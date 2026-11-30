@@ -46,11 +46,22 @@ use phoenix_runtime::update::{
    Update,
 };
 use phoenix_runtime::{
+   ButtonSpec,
+   ChoiceSpec,
    Error,
+   Here,
+   Holding,
+   MountSlot,
    Notice,
+   PageSpec,
    Platform,
    Plugin,
    Started,
+   Tweak,
+   UiRefusal,
+   WasmAction,
+   WasmDecorator,
+   WasmTab,
    discord::{
       Authorization,
       DiscordError,
@@ -251,6 +262,95 @@ impl Platform for Mobile {
       let _ = picker::toast(message);
    }
 
+   fn banner(&self, _plugin: &str, title: &str, body: Option<&str>, sticky: bool) {
+      patches::banners::show_banner(
+         title.to_owned(),
+         body.map(str::to_owned),
+         None,
+         None,
+         if sticky { 0 } else { 5000 },
+         patches::banners::BannerAction::None,
+      );
+   }
+
+   fn here(&self) -> Here {
+      patches::here()
+   }
+
+   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+      match tweak {
+         Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
+         Tweak::HideFriendRequestCount
+         | Tweak::HideMessageRequestCount
+         | Tweak::KeepDmCalls
+         | Tweak::NoAfkMove
+         | Tweak::SaveAvatars
+         | Tweak::CollapseChannels
+         | Tweak::StayAfterForward
+         | Tweak::SpotifyKeepPlayingInVoice
+         | Tweak::SpotifyKeepActivityWhenIdle
+         | Tweak::UnlockStreamQuality => Err(UiRefusal::NotOnThisPlatform),
+      }
+   }
+
+   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+      Ok(Holding::Hidden(patches::hidden::hide(plugin.to_owned(), id.to_owned())))
+   }
+
+   fn let_go(&self, holding: Holding) {
+      match holding {
+         Holding::Tweak(id) => bridge::enable_haptics(id),
+         Holding::Hidden(id) => patches::hidden::unhide(id),
+      }
+   }
+
+   fn pickers(&self, picker: phoenix_runtime::Picker, on: bool) {
+      patches::set_wasm_picker(picker, on);
+   }
+
+   fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
+      patches::double_tap::set(on);
+      Ok(())
+   }
+
+   #[cfg(target_os = "android")]
+   fn import_font(&self, plugin: &str) -> Result<bool, phoenix_runtime::LookError> {
+      fonts::import(plugin).map_err(phoenix_runtime::LookError::Failed)
+   }
+
+   #[cfg(target_os = "android")]
+   fn set_face(
+      &self,
+      plugin: &str,
+      face: phoenix_runtime::Face,
+   ) -> Result<(), phoenix_runtime::LookError> {
+      let face = match face {
+         phoenix_runtime::Face::Discord => return Ok(()),
+         phoenix_runtime::Face::System => fonts::Face::System,
+         phoenix_runtime::Face::Imported => fonts::Face::Imported,
+      };
+      fonts::apply(plugin, face).map_err(phoenix_runtime::LookError::Failed)
+   }
+
+   #[cfg(target_os = "android")]
+   fn restart(&self) -> Result<(), phoenix_runtime::LookError> {
+      install::restart().map_err(phoenix_runtime::LookError::Failed)
+   }
+
+   fn copy(&self, text: &str) -> Result<(), UiRefusal> {
+      picker::copy(text).map_err(|err| {
+         log::warn!("copy: {err}");
+         UiRefusal::Failed
+      })
+   }
+
+   fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+      picker::open(url).map_err(|err| {
+         log::warn!("open {url}: {err}");
+         UiRefusal::Failed
+      })
+   }
+
    fn notify(&self, notice: Notice<'_>) {
       match notice {
          Notice::UpdateAvailable(update) => {
@@ -344,5 +444,87 @@ impl Platform for Mobile {
       }
       #[cfg(not(target_os = "android"))]
       vec![("System", format!("iOS ({})", std::env::consts::ARCH))]
+   }
+
+   fn mount_button(
+      &self,
+      plugin: &str,
+      slot: MountSlot,
+      id: u64,
+      button: &ButtonSpec,
+   ) -> Result<(), UiRefusal> {
+      patches::wasm::mount_button(plugin, slot, id, button)
+   }
+
+   fn update_button(&self, id: u64, button: &ButtonSpec) {
+      patches::wasm::update_mounted(id, button);
+   }
+
+   fn unmount(&self, id: u64) {
+      patches::wasm::unmount(id);
+   }
+
+   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      patches::tree::open(id, page);
+      Ok(())
+   }
+
+   fn update_page(&self, id: u64, page: &PageSpec) {
+      patches::tree::update(id, page);
+   }
+
+   fn close_page(&self, id: u64) {
+      patches::tree::close(id);
+   }
+
+   fn choose(
+      &self,
+      title: Option<&str>,
+      message: Option<&str>,
+      options: &[ChoiceSpec],
+   ) -> Result<Option<u32>, UiRefusal> {
+      patches::wasm::choose(title, message, options)
+   }
+
+   fn action_added(&self, action: &WasmAction) {
+      patches::wasm::action_added(action);
+   }
+
+   fn action_removed(&self, action: &WasmAction) {
+      patches::wasm::action_removed(action);
+   }
+
+   fn decorator_added(&self, decorator: &WasmDecorator) {
+      patches::wasm::decorator_added(decorator);
+   }
+
+   fn decorator_removed(&self, decorator: &WasmDecorator) {
+      patches::wasm::decorator_removed(decorator);
+   }
+
+   fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
+      patches::wasm::tab_added(tab);
+      Ok(())
+   }
+
+   fn tab_removed(&self, tab: &WasmTab) {
+      patches::wasm::tab_removed(tab);
+   }
+
+   fn show_tab(
+      &self,
+      tab: &WasmTab,
+      user: u64,
+      id: u64,
+      page: &PageSpec,
+   ) -> Result<(), UiRefusal> {
+      let contribution =
+         patches::wasm::tab_contribution(tab.id).ok_or(UiRefusal::NotOnThisPlatform)?;
+      patches::tree::show_tab(contribution, user, id, page);
+      Ok(())
+   }
+
+   fn redecorate(&self, decorator: &WasmDecorator, id: Option<u64>) {
+      patches::wasm::redecorate(decorator, id);
    }
 }

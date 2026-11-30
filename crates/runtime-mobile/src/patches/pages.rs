@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use phoenix_ui_mobile::{
    Op,
    Prop,
+   Props,
    ViewKind,
    get_prop,
    prop,
@@ -15,6 +16,7 @@ use crate::{
    js::page::page_closed,
    patches::{
       ACTIVE,
+      tree,
       Before,
       Draft,
       Handler,
@@ -97,9 +99,176 @@ impl Patches {
 
    /// Pushes a full-screen native Phoenix page onto the active `Navigator`.
    pub fn open_page(&mut self, id: u32, title: &str, sections: Vec<PageSection>) -> Vec<Op> {
+      let content = sections
+         .into_iter()
+         .map(|section| self.page_section(id, section))
+         .collect();
+      self.push_page(id, title, content).0
+   }
+
+   /// Pushes wasm page `id` with its tree drawn as `root`.
+   pub fn open_tree(&mut self, id: u32, title: &str, root: Draft) -> Vec<Op> {
+      let (ops, content) = self.push_page(id, title, vec![root]);
+      if let Some((content, tree)) = content
+         && let Some(root) = Placed::from_ops(&ops, tree)
+      {
+         self.trees.insert(id, Shown { content, root });
+      }
+      ops
+   }
+
+   /// Draws `root` in place of wasm page `id`'s tree, keeping the page open
+   /// and every view whose kind did not change, so a text box keeps focus.
+   pub fn replace_tree(&mut self, id: u32, root: Draft) -> Vec<Op> {
+      let Some(shown) = self.trees.remove(&id) else {
+         return Vec::new();
+      };
+      let Some(at) = self
+         .slots
+         .iter()
+         .position(|slot| slot.kind == SlotKind::Page(id))
+      else {
+         return Vec::new();
+      };
+      let mut out = Vec::new();
+      let mut dead = Vec::new();
+      let was = shown.root.id;
+      let root = self.reconcile(shown.root, root, None, &mut out, &mut dead);
+      if root.id != was {
+         out.push(Op::Children {
+            id:  shown.content,
+            ids: vec![root.id],
+         });
+      }
+      self.forget_ids(&dead);
+      let slot = &mut self.slots[at];
+      slot.all.retain(|known| !dead.contains(known));
+      let mut drawn = Vec::new();
+      root.ids(&mut drawn);
+      drawn.retain(|id| !slot.all.contains(id));
+      slot.all.extend(drawn);
+      if !dead.is_empty() {
+         out.push(Op::Delete { ids: dead });
+      }
+      self.trees.insert(id, Shown {
+         content: shown.content,
+         root,
+      });
+      out
+   }
+
+   /// `draft` drawn over `old`: views of the same kind at the same place are
+   /// updated in place, the rest made anew, and what is left goes to `dead`.
+   fn reconcile(
+      &mut self,
+      old: Placed,
+      draft: Draft,
+      inherited: Option<&Handler>,
+      out: &mut Vec<Op>,
+      dead: &mut Vec<i32>,
+   ) -> Placed {
+      if old.kind != draft.kind {
+         old.ids(dead);
+         return self.place_view(draft, inherited, out);
+      }
+      let handler = draft.press.or_else(|| inherited.cloned());
+      match &handler {
+         Some(handler) => self.handlers.insert(old.id, handler.clone()),
+         None => self.handlers.remove(&old.id),
+      };
+      let was_ids = old.kids.iter().map(|kid| kid.id).collect::<Vec<_>>();
+      let mut leftover = old.kids.into_iter();
+      let kids = draft
+         .kids
+         .into_iter()
+         .map(|kid| {
+            match leftover.next() {
+               Some(was) => self.reconcile(was, kid, handler.as_ref(), out, dead),
+               None => self.place_view(kid, handler.as_ref(), out),
+            }
+         })
+         .collect::<Vec<_>>();
+      for was in leftover {
+         was.ids(dead);
+      }
+      let mut changed = draft
+         .props
+         .iter()
+         .filter(|(key, value)| get_prop(&old.props, *key) != Some(value))
+         .cloned()
+         .collect::<Vec<_>>();
+      changed.extend(
+         old.props
+            .iter()
+            .filter(|(key, _)| get_prop(&draft.props, *key).is_none())
+            .map(|(key, _)| (*key, Value::Null)),
+      );
+      if !changed.is_empty() {
+         out.push(Op::Update {
+            id:    old.id,
+            props: changed,
+         });
+      }
+      let ids = kids.iter().map(|kid| kid.id).collect::<Vec<_>>();
+      if ids != was_ids {
+         out.push(Op::Children { id: old.id, ids });
+      }
+      Placed {
+         id: old.id,
+         kind: draft.kind,
+         props: draft.props,
+         kids,
+      }
+   }
+
+   /// `draft` made anew, with handlers bound and its ops in `out`.
+   fn place_view(
+      &mut self,
+      draft: Draft,
+      inherited: Option<&Handler>,
+      out: &mut Vec<Op>,
+   ) -> Placed {
+      let handler = draft.press.or_else(|| inherited.cloned());
+      let kids = draft
+         .kids
+         .into_iter()
+         .map(|kid| self.place_view(kid, handler.as_ref(), out))
+         .collect::<Vec<_>>();
+      let id = self.next_id;
+      self.next_id += 1;
+      if let Some(handler) = handler {
+         self.handlers.insert(id, handler);
+      }
+      out.push(Op::Create {
+         id,
+         kind: draft.kind.clone(),
+         props: draft.props.clone(),
+      });
+      if !kids.is_empty() {
+         out.push(Op::Children {
+            id,
+            ids: kids.iter().map(|kid| kid.id).collect(),
+         });
+      }
+      Placed {
+         id,
+         kind: draft.kind,
+         props: draft.props,
+         kids,
+      }
+   }
+
+   /// Pushes a page holding `content`, returning its ops and, when the
+   /// content box was drawn, its id and the first content node's.
+   fn push_page(
+      &mut self,
+      id: u32,
+      title: &str,
+      content: Vec<Draft>,
+   ) -> (Vec<Op>, Option<(i32, i32)>) {
       let Some(navigator) = self.mirror.active_navigator() else {
          log::warn!("open_page: no active navigator");
-         return Vec::new();
+         return (Vec::new(), None);
       };
       log::info!("open_page: pushing page {id} onto navigator {navigator}");
       let layouts = phoenix_ui_mobile::templates();
@@ -135,18 +304,26 @@ impl Patches {
          back.press = Some(Handler::PageBack(id));
       }
 
-      let built_sections = sections
-         .into_iter()
-         .map(|section| self.page_section(id, section))
-         .collect::<Vec<_>>();
-
-      if let Some(content) = page.find(PAGE_CONTENT) {
-         content.kids = built_sections;
+      if let Some(box_) = page.find(PAGE_CONTENT) {
+         box_.kids = content;
       }
 
       let mut out = Vec::new();
       let mut all = Vec::new();
-      let root = self.emit(page, None, &mut out, &mut all);
+      let mut seen = Vec::new();
+      let root = self.emit_seen(page, None, &mut out, &mut all, &mut seen);
+      let content = seen
+         .iter()
+         .find(|(src, _)| *src == PAGE_CONTENT)
+         .map(|&(_, box_)| box_)
+         .and_then(|box_| {
+            out.iter().find_map(|op| {
+               match op {
+                  Op::Children { id, ids } if *id == box_ => Some((box_, *ids.first()?)),
+                  _ => None,
+               }
+            })
+         });
       self.slots.push(Slot {
          kind: SlotKind::Page(id),
          anchor: navigator,
@@ -163,7 +340,7 @@ impl Patches {
          id:    navigator,
          props: vec![(Prop::INDEX, Value::I32(index))],
       });
-      out
+      (out, content)
    }
 
    fn page_section(&self, id: u32, section: PageSection) -> Draft {
@@ -263,6 +440,7 @@ impl Patches {
          return Vec::new();
       };
       let slot = self.slots.remove(at);
+      self.trees.remove(&id);
       self.forget_ids(&slot.all);
       let mut out = Vec::new();
       if self.mirror.has_kids(slot.parent) {
@@ -336,9 +514,63 @@ fn boxed(content: Draft) -> Draft {
    }
 }
 
+/// A wasm page's tree on screen: the box holding it and its root view.
+pub struct Shown {
+   content: i32,
+   root:    Placed,
+}
+
+/// A view of a wasm page as last sent, so a redraw sends only what changed.
+struct Placed {
+   id:    i32,
+   kind:  ViewKind,
+   props: Props,
+   kids:  Vec<Self>,
+}
+
+impl Placed {
+   /// View `id` as the `Create` and `Children` ops in `ops` built it.
+   fn from_ops(ops: &[Op], id: i32) -> Option<Self> {
+      let (kind, props) = ops.iter().find_map(|op| {
+         match op {
+            Op::Create { id: made, kind, props } if *made == id => Some((kind, props)),
+            _ => None,
+         }
+      })?;
+      let kids = ops
+         .iter()
+         .find_map(|op| {
+            match op {
+               Op::Children { id: parent, ids } if *parent == id => Some(ids.as_slice()),
+               _ => None,
+            }
+         })
+         .unwrap_or_default()
+         .iter()
+         .map(|kid| Self::from_ops(ops, *kid))
+         .collect::<Option<Vec<_>>>()?;
+      Some(Self {
+         id,
+         kind: kind.clone(),
+         props: props.clone(),
+         kids,
+      })
+   }
+
+   /// This view's id and every one under it.
+   fn ids(&self, into: &mut Vec<i32>) {
+      into.push(self.id);
+      for kid in &self.kids {
+         kid.ids(into);
+      }
+   }
+}
+
 pub fn close(id: u32) -> Vec<Op> {
    let ops = patches().close_page(id);
-   if let Some(engine) = phoenix_runtime::engine() {
+   if !tree::closed(id)
+      && let Some(engine) = phoenix_runtime::engine()
+   {
       page_closed(&engine, id);
    }
    ops

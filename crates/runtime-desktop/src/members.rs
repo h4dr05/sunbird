@@ -22,6 +22,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::Decoration;
 use phoenix_sigs::desktop;
 
 use crate::{
@@ -61,6 +62,28 @@ pub enum Place {
 }
 
 impl Place {
+   /// The wasm decorations drawn here, and whether each goes at the row's end.
+   const fn wasm(self) -> &'static [(Decoration, bool)] {
+      match self {
+         Self::Members => &[(Decoration::MemberName, false)],
+         Self::Headers => &[(Decoration::AuthorName, false)],
+         Self::Channels => &[(Decoration::ChannelStart, false), (Decoration::ChannelEnd, true)],
+      }
+   }
+
+   /// The place wasm decorations at `decoration` draw in.
+   pub const fn of(decoration: Decoration) -> Option<Self> {
+      match decoration {
+         Decoration::MemberName => Some(Self::Members),
+         Decoration::AuthorName => Some(Self::Headers),
+         Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
+         Decoration::MessageContent
+         | Decoration::MessageHeader
+         | Decoration::ServerTooltip
+         | Decoration::ProfileSection => None,
+      }
+   }
+
    pub const fn decorations(self) -> &'static Decorations {
       match self {
          Self::Members => &MEMBERS,
@@ -98,6 +121,26 @@ impl Decorations {
 
    pub fn active(&self) -> bool {
       self.active.load(Ordering::Relaxed) > 0
+         || self
+            .place
+            .wasm()
+            .iter()
+            .any(|&(decoration, _)| phoenix_runtime::wasm_decorates(decoration))
+   }
+
+   /// Forgets what was drawn for `id`, or for every item, so wasm decorators
+   /// are asked again.
+   pub fn redecorate(&'static self, id: Option<u64>) {
+      if self.active() {
+         self.ensure_worker();
+      }
+      if let Ok(mut map) = self.cache.write() {
+         match id {
+            Some(id) => map.remove(id),
+            None => map.clear(),
+         }
+      }
+      self.redraw();
    }
 
    pub fn set_active_count(&'static self, count: usize) {
@@ -152,7 +195,7 @@ impl Decorations {
                while let Ok(id) = rx.recv() {
                   let mut any_drawn = false;
                   for uid in batch(id, &rx) {
-                     if self.active.load(Ordering::Acquire) == 0 {
+                     if !self.active() {
                         break;
                      }
                      let Some(revision) = self.cache.read().ok().and_then(|map| {
@@ -167,6 +210,13 @@ impl Decorations {
                      let mut items = phoenix_runtime::engine().map_or_default(|engine| {
                         crate::js::ui::render_decorations(&engine, self.place, uid)
                      });
+                     for &(decoration, end) in self.place.wasm() {
+                        items.extend(
+                           phoenix_runtime::wasm_decorate(decoration, uid)
+                              .into_iter()
+                              .map(|rendered| RenderedAccessory::from_wasm(&rendered, end)),
+                        );
+                     }
                      items.sort_by_key(|a| a.priority);
                      let drawn = !items.is_empty();
                      let published = self.cache.write().is_ok_and(|mut map| {

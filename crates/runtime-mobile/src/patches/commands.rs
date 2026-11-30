@@ -300,9 +300,21 @@ pub fn force_text(input: i32, text: &str) -> Op {
 /// left, or nothing.
 pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
    let context = press_context(&Place::Screen);
-   let sent = phoenix_runtime::engine().map_or(Sent::Unchanged, |engine| {
+   let scripted = phoenix_runtime::engine().map_or(Sent::Unchanged, |engine| {
       messages::submit(&engine, text, &context)
    });
+   let sent = match scripted {
+      Sent::Cancel => Sent::Cancel,
+      Sent::Text(edited) => phoenix_runtime::wasm_on_send(edited, context.channel_id.as_deref())
+         .map_or(Sent::Cancel, Sent::Text),
+      Sent::Unchanged => {
+         match phoenix_runtime::wasm_on_send(text.to_owned(), context.channel_id.as_deref()) {
+            None => Sent::Cancel,
+            Some(edited) if edited == text => Sent::Unchanged,
+            Some(edited) => Sent::Text(edited),
+         }
+      },
+   };
    if !matches!(sent, Sent::Cancel) {
       patches().resent.push(frame.to_vec());
    }

@@ -1,7 +1,11 @@
 package sunbird:plugin@0.1.0;
 
 interface lifecycle {
+   use types.{snowflake};
+
    init: async func() -> result<_, string>;
+   /// What `host.defer` asked for.
+   deferred: async func(tag: u32, id: snowflake);
 }
 
 /// Every plugin. A plugin adds a grant by including its world, so its imports are its grants.
@@ -11,33 +15,31 @@ world base {
    import storage;
    import settings;
    import ui;
+   import tweaks;
+   import appearance;
    import commands;
+   import regex;
+   import json;
    export lifecycle;
-   export settings-handler;
-   export ui-handler;
-   export commands-handler;
 }
 
 world with-gateway {
    import gateway;
-   export gateway-handler;
+   import stores;
 }
 
 world with-rewrite {
    include with-gateway;
    import rewrite;
-   export rewrite-handler;
 }
 
 world with-discord-read {
    import discord;
-   export discord-handler;
 }
 
 world with-discord-write {
    include with-discord-read;
    import discord-write;
-   export discord-write-handler;
 }
 
 world with-http {
@@ -46,13 +48,22 @@ world with-http {
 
 world with-messages {
    import messages;
-   export messages-handler;
 }
 
+/// Everything a plugin can import or export. A plugin's own world exports only the handlers it
+/// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
    include base;
    include with-rewrite;
    include with-discord-write;
    include with-http;
    include with-messages;
+   export settings-handler;
+   export ui-handler;
+   export commands-handler;
+   export gateway-handler;
+   export rewrite-handler;
+   export discord-handler;
+   export discord-write-handler;
+   export messages-handler;
 }

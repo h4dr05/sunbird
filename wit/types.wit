@@ -30,6 +30,9 @@ interface host {
    now: func() -> u64;
    /// At most an hour.
    sleep: async func(ms: u32);
+   /// Calls the plugin's `lifecycle.deferred(tag, id)` once the current call
+   /// returns, so a sync handler like `render` can start async work.
+   defer: func(tag: u32, id: snowflake);
 }
 
 interface log {

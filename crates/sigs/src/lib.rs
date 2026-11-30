@@ -80,7 +80,11 @@ pub const MACOS_MALLOC: &str = "MallocNanoZone";
 
 /// Name of the plugin bundle the patcher stores next to the loader in the APK's
 /// native library directory, a JSON object of plugin name to source.
+///
+/// Wasm plugins sit under their name plus [`WASM_SUFFIX`], as base64.
 pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+
+pub const WASM_SUFFIX: &str = ".wasm";
 
 /// Offset of the handler pointer in a gateway registry entry `{name ptr, name
 /// len, handler}`.

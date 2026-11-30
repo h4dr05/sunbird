@@ -29,9 +29,11 @@ mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
+mod holds;
 mod icons;
 mod js;
 mod located;
+mod looks;
 pub mod mana_theme;
 mod members;
 mod message;
@@ -59,6 +61,7 @@ mod user_panel;
 mod views;
 
 use std::{
+   collections::HashMap,
    ffi::c_void,
    path::{
       Path,
@@ -66,6 +69,7 @@ use std::{
    },
    sync::{
       Arc,
+      LazyLock,
       Mutex,
       PoisonError,
    },
@@ -74,11 +78,30 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   ButtonSpec,
+   ChoiceSpec,
+   Decoration,
    Error,
+   Here,
+   Holding,
+   IconSpec,
+   Look,
+   LookError,
+   MountSlot,
    Notice,
+   PageEvent,
+   PageSpec,
+   Picker,
    Platform,
    Plugin,
+   ShortcutSpec,
    Started,
+   ThemeInfo,
+   Tweak,
+   UiRefusal,
+   WasmAction,
+   WasmDecorator,
+   WasmTab,
    discord::{
       Authorization,
       DiscordError,
@@ -94,6 +117,7 @@ use phoenix_runtime::{
       Done,
    },
    store::{
+      self,
       Rows,
       StoreError,
    },
@@ -104,12 +128,36 @@ use rquickjs::{
    Object,
 };
 
+use crate::{
+   call_idle::Timer,
+   composer::buttons,
+   counts::Count,
+   holds::Hold,
+};
 use crate::os::{
    DesktopOs,
    Os,
 };
 
 struct Desktop;
+
+/// The slot each mounted wasm button is drawn in, by its id.
+static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::default);
+
+/// The modal each open wasm page is drawn in, by the page's id.
+static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
+
+/// Wasm page `id` as a modal page holding its tree.
+fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+   modal::PageModalSpec {
+      title:    page.title.clone(),
+      sections: vec![modal::ModalSection::Tree {
+         page:     id,
+         root:     page.root.clone(),
+         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+      }],
+   }
+}
 
 /// A `POST /ui/choose` or `POST /ui/sheet` body.
 #[derive(serde::Deserialize)]
@@ -621,6 +669,275 @@ impl Platform for Desktop {
       })
    }
 
+   fn mount_button(
+      &self,
+      _plugin: &str,
+      slot: MountSlot,
+      id: u64,
+      button: &ButtonSpec,
+   ) -> Result<(), UiRefusal> {
+      let drawn = match slot {
+         MountSlot::ComposerActions => buttons::hooked(),
+         MountSlot::HeaderActions => toolbar::ready(),
+         MountSlot::ServerList => server_list::ready(),
+      };
+      if !drawn {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      MOUNTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(id, slot);
+      self.update_button(id, button);
+      Ok(())
+   }
+
+   fn update_button(&self, id: u64, button: &ButtonSpec) {
+      const ACCENT: u32 = 0xFF58_65F2;
+
+      let slot = MOUNTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&id)
+         .copied();
+      let label = button.label.clone();
+      match slot {
+         Some(MountSlot::ComposerActions) => {
+            let icon = button.icon.as_ref().and_then(icons::path);
+            buttons::set(buttons::Button {
+               id,
+               label,
+               tint: button.active.then_some(ACCENT),
+               icon,
+            });
+         },
+         Some(MountSlot::HeaderActions) => {
+            let name = match &button.icon {
+               Some(IconSpec::Mana(name)) => Some(name.as_str()),
+               Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+            };
+            // The toolbar draws only Mana icons, so anything else shows the
+            // plugin glyph.
+            let icon = context_menu::map_icon(name).or_else(|| context_menu::map_icon(None));
+            if let Some(icon) = icon {
+               toolbar::set(id, icon, label, 0);
+            }
+         },
+         Some(MountSlot::ServerList) => server_list::set(server_list::Button { id, label }),
+         None => {},
+      }
+   }
+
+   fn unmount(&self, id: u64) {
+      let slot = MOUNTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&id);
+      match slot {
+         Some(MountSlot::ComposerActions) => buttons::remove(&[id]),
+         Some(MountSlot::HeaderActions) => toolbar::remove(id),
+         Some(MountSlot::ServerList) => server_list::remove(&[id]),
+         None => {},
+      }
+   }
+
+   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      shortcuts::hold_wasm(id, phoenix_ui_desktop::Shortcut {
+         key:   shortcut.key,
+         ctrl:  shortcut.ctrl,
+         shift: shortcut.shift,
+         alt:   shortcut.alt,
+      });
+      Ok(())
+   }
+
+   fn remove_shortcut(&self, id: u64) {
+      shortcuts::release_wasm(id);
+   }
+
+   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      if !modal::hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      let dismissed: Arc<dyn Fn() + Send + Sync> =
+         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
+      let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
+      PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(id, shown);
+      Ok(())
+   }
+
+   fn update_page(&self, id: u64, page: &PageSpec) {
+      let shown = PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&id)
+         .copied();
+      if let Some(shown) = shown {
+         modal::replace_page(shown, page_modal(id, page));
+      }
+   }
+
+   fn close_page(&self, id: u64) {
+      let shown = PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&id);
+      if let Some(shown) = shown {
+         modal::close_page(shown);
+      }
+   }
+
+   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+      let hold = match tweak {
+         Tweak::HideFriendRequestCount => Hold::HiddenCount(Count::FriendRequests),
+         Tweak::HideMessageRequestCount => Hold::HiddenCount(Count::MessageRequests),
+         Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
+         Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
+         Tweak::SaveAvatars => Hold::AvatarViewer,
+         Tweak::CollapseChannels => Hold::CollapsedChannels,
+         Tweak::StayAfterForward => Hold::StayAfterForward,
+         Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
+         Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(spotify::Tweak::IdleActivity),
+         Tweak::UnlockStreamQuality => Hold::StreamQuality,
+         Tweak::NoHaptics => return Err(UiRefusal::NotOnThisPlatform),
+      };
+      holds::take(plugin, hold)
+         .map(Holding::Tweak)
+         .ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
+   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+      if id != "composer.gift" {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      holds::take(plugin, Hold::HiddenGift)
+         .map(Holding::Hidden)
+         .ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
+   fn let_go(&self, holding: Holding) {
+      match holding {
+         Holding::Tweak(id) | Holding::Hidden(id) => holds::release(id),
+      }
+   }
+
+   fn pickers(&self, picker: Picker, on: bool) {
+      match picker {
+         Picker::Emoji => emoji::unlock_wasm(on),
+         Picker::Sticker => sticker::set_wasm(on),
+      }
+   }
+
+   fn here(&self) -> Here {
+      #[derive(serde::Deserialize)]
+      struct Me {
+         id: String,
+      }
+
+      #[derive(serde::Deserialize)]
+      struct Selected {
+         channel_id: String,
+      }
+
+      let Some(database) = phoenix_runtime::state()
+         .and_then(|state| store::database(&state.files_dir()).ok())
+      else {
+         return Here::default();
+      };
+      let meta = |key| store::meta(&database, key).ok().flatten();
+      Here {
+         channel: meta("selected")
+            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
+            .map(|selected| selected.channel_id),
+         guild:   None,
+         me:      meta("me")
+            .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
+            .map(|me| me.id),
+      }
+   }
+
+   fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
+      double_click::set_wasm_active(on);
+      Ok(())
+   }
+
+   fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
+      if !gpui_theme::is_supported() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      Ok(gpui_theme::list(&looks::themes_dir())
+         .into_iter()
+         .map(|theme| {
+            ThemeInfo {
+               file:        theme.file,
+               name:        theme.name,
+               description: theme.description,
+               author:      theme.author,
+            }
+         })
+         .collect())
+   }
+
+   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
+      let owner = looks::Owner::Wasm(id);
+      match look {
+         Look::ThemeFile(file) => looks::apply_file(owner, file).map_err(LookError::Failed),
+         Look::ThemeCss(css) => {
+            if !gpui_theme::is_supported() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            looks::set_css(owner, css)
+               .then_some(())
+               .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
+         },
+         Look::Fonts { main, mono } => {
+            if !gpui_font::is_supported() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            looks::set_fonts(owner, main, mono);
+            Ok(())
+         },
+      }
+   }
+
+   fn drop_look(&self, id: u64) {
+      looks::release(&looks::Owner::Wasm(id));
+   }
+
+   fn open_themes_folder(&self) -> Result<(), LookError> {
+      let dir = looks::themes_dir();
+      std::thread::spawn(move || gpui_theme::open_dir(&dir));
+      Ok(())
+   }
+
+   fn font_families(&self) -> Result<Vec<String>, LookError> {
+      if !gpui_font::is_supported() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      Ok(gpui_font::families())
+   }
+
+   fn restart(&self) -> Result<(), LookError> {
+      recovery::restart().map_err(LookError::Failed)
+   }
+
+   fn copy(&self, text: &str) -> Result<(), UiRefusal> {
+      phoenix_ui_desktop::copy(text).map_err(|err| {
+         log::warn!("copy: {err}");
+         UiRefusal::Failed
+      })
+   }
+
+   fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+      phoenix_ui_desktop::open_url(url).map_err(|err| {
+         log::warn!("open {url}: {err}");
+         UiRefusal::Failed
+      })
+   }
+
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ctx.store_userdata(js::Desktop::default())
          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;
@@ -704,6 +1021,20 @@ impl Platform for Desktop {
 
    fn toast(&self, message: &str) {
       phoenix_ui_desktop::toast(message);
+   }
+
+   fn banner(&self, plugin: &str, title: &str, body: Option<&str>, sticky: bool) {
+      let shown = notices::show(notices::Notice {
+         source:    plugin.to_owned(),
+         title:     title.to_owned(),
+         body:      body.map(str::to_owned),
+         accent:    None,
+         duration:  (!sticky).then_some(notices::DURATION),
+         pressable: false,
+      });
+      if shown.is_none() {
+         phoenix_ui_desktop::notify(title, body);
+      }
    }
 
    fn notify(&self, notice: Notice<'_>) {
@@ -892,6 +1223,88 @@ impl Platform for Desktop {
          ),
          ("Patches", patches),
       ]
+   }
+
+   fn choose(
+      &self,
+      title: Option<&str>,
+      message: Option<&str>,
+      options: &[ChoiceSpec],
+   ) -> Result<Option<u32>, UiRefusal> {
+      let body = message.map(|text| {
+         modal::ModalSection::Text {
+            title: None,
+            text:  text.to_owned(),
+         }
+      });
+      let items = options
+         .iter()
+         .map(|option| {
+            modal::ChoiceOption {
+               label:  option.label.clone(),
+               danger: option.danger,
+            }
+         })
+         .collect();
+      let title = title.unwrap_or("Sunbird").to_owned();
+      let picked = modal::ask(title, body, items, Duration::from_secs(600));
+      Ok(u32::try_from(picked).ok())
+   }
+
+   fn action_added(&self, action: &WasmAction) {
+      context_menu::wasm_added(action);
+   }
+
+   fn action_removed(&self, action: &WasmAction) {
+      context_menu::wasm_removed(action.id);
+   }
+
+   fn decorator_added(&self, decorator: &WasmDecorator) {
+      redecorate(decorator.decoration, None);
+   }
+
+   fn decorator_removed(&self, decorator: &WasmDecorator) {
+      redecorate(decorator.decoration, None);
+   }
+
+   fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
+      context_menu::tab_added(tab);
+      Ok(())
+   }
+
+   fn tab_removed(&self, tab: &WasmTab) {
+      context_menu::tab_removed(tab.id);
+   }
+
+   fn show_tab(
+      &self,
+      _tab: &WasmTab,
+      _user: u64,
+      id: u64,
+      page: &PageSpec,
+   ) -> Result<(), UiRefusal> {
+      self.open_page(id, page)
+   }
+
+   fn redecorate(&self, decorator: &WasmDecorator, id: Option<u64>) {
+      redecorate(decorator.decoration, id);
+   }
+}
+
+/// Forgets what was drawn at `decoration` for `id`, or for every item.
+fn redecorate(decoration: Decoration, id: Option<u64>) {
+   match decoration {
+      Decoration::MessageContent | Decoration::MessageHeader => accessories::redecorate(id),
+      Decoration::ServerTooltip => server_tooltip::redecorate(id),
+      Decoration::ProfileSection => {},
+      Decoration::MemberName
+      | Decoration::AuthorName
+      | Decoration::ChannelStart
+      | Decoration::ChannelEnd => {
+         if let Some(place) = members::Place::of(decoration) {
+            place.decorations().redecorate(id);
+         }
+      },
    }
 }
 

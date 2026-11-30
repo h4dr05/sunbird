@@ -1,0 +1,33 @@
+package sunbird:plugin@0.1.0;
+
+/// Switches that stay on while any plugin holds them. Desktop has most of them, phones have
+/// `no-haptics` and `hide`.
+interface tweaks {
+   use ui.{ui-error};
+
+   enum tweak {
+      hide-friend-request-count,
+      hide-message-request-count,
+      /// The solo DM call disconnect after 3 minutes.
+      keep-dm-calls,
+      /// The guild AFK move and disconnect.
+      no-afk-move,
+      /// Avatars opened in the media viewer can be copied and saved.
+      save-avatars,
+      collapse-channels,
+      /// Forwarding to one destination keeps the current channel open.
+      stay-after-forward,
+      no-haptics,
+      spotify-keep-playing-in-voice,
+      spotify-keep-activity-when-idle,
+      /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
+      unlock-stream-quality,
+   }
+
+   /// Dropping it lets the switch go.
+   resource held;
+
+   take: func(tweak: tweak) -> result<held, ui-error>;
+   /// Hides the views with accessibility id `id`, like `composer.gift`. Desktop knows only that one.
+   hide: func(id: string) -> result<held, ui-error>;
+}

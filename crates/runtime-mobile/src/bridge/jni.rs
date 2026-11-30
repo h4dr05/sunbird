@@ -64,6 +64,7 @@ use crate::{
       env,
       jni,
       new_bytes,
+      on_thread_stack,
       read_bytes,
       read_string,
       signature,
@@ -151,6 +152,10 @@ pub fn attach() {
 
 /// Passes `frame` to `GuestHost.invoke`.
 pub fn invoke(frame: &[u8]) -> bool {
+   on_thread_stack(|| invoke_here(frame)).unwrap_or(false)
+}
+
+fn invoke_here(frame: &[u8]) -> bool {
    let guest_host = GUEST_HOST.load(Ordering::Acquire);
    if guest_host.is_null() {
       return false;
@@ -192,6 +197,10 @@ pub fn wake() {
 
 /// Queues view `frame` through `GuestHost.d`.
 pub fn inject(frame: &[u8]) -> bool {
+   on_thread_stack(|| inject_here(frame)).unwrap_or(false)
+}
+
+fn inject_here(frame: &[u8]) -> bool {
    let guest_host = GUEST_HOST.load(Ordering::Acquire);
    let (Some(body), false) = (frame.strip_prefix(&[0; 4]), guest_host.is_null()) else {
       return false;

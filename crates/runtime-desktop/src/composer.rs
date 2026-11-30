@@ -138,6 +138,10 @@ pub mod buttons {
       js,
       modal,
    };
+   use phoenix_runtime::wasm::{
+      OWNED,
+      imports,
+   };
 
    /// A plugin button as the render draws it: its icon, else its label, in
    /// its `tint` while it has one.
@@ -165,6 +169,11 @@ pub mod buttons {
       }
       drop(buttons);
       accessories::invalidate_discord_windows();
+   }
+
+   /// Whether the chat bar's button row is hooked in this build.
+   pub fn hooked() -> bool {
+      ORIG.get().is_some()
    }
 
    pub fn remove(ids: &[u64]) {
@@ -568,7 +577,9 @@ pub mod buttons {
             .name("sunbird-composer".to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
-                  if let Some(engine) = phoenix_runtime::engine() {
+                  if id & OWNED != 0 {
+                     imports::pressed(id);
+                  } else if let Some(engine) = phoenix_runtime::engine() {
                      js::ui::press_composer_button(&engine, id);
                   }
                }

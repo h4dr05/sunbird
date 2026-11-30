@@ -32,6 +32,8 @@ const CHANNEL_ID: usize = 8;
 const STICKER_ID: usize = 0x18;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static JS: AtomicBool = AtomicBool::new(false);
+static WASM: AtomicBool = AtomicBool::new(false);
 static SEND: OnceLock<SendFn> = OnceLock::new();
 static GATES: OnceLock<[CodePatch; 2]> = OnceLock::new();
 
@@ -60,9 +62,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-/// Whether a plugin holds an `onStickerPick` handler, patching the picker's
-/// Nitro tests out while one does.
+/// Whether a JS plugin holds an `onStickerPick` handler.
 pub fn set_active(active: bool) {
+   JS.store(active, Ordering::Release);
+   apply();
+}
+
+/// Whether a wasm plugin hooks sticker picks.
+pub fn set_wasm(active: bool) {
+   WASM.store(active, Ordering::Release);
+   apply();
+}
+
+/// Patches the picker's Nitro tests out while any plugin takes picks.
+fn apply() {
+   let active = JS.load(Ordering::Acquire) || WASM.load(Ordering::Acquire);
    if ACTIVE.swap(active, Ordering::AcqRel) == active {
       return;
    }
@@ -128,8 +142,9 @@ extern "C" fn send(
             log::warn!("sticker send: no sticker and channel where expected");
             return false;
          };
-         phoenix_runtime::engine()
-            .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
+         phoenix_runtime::wasm_sticker_pick(id, Some(channel))
+            || phoenix_runtime::engine()
+               .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
       })
       .unwrap_or(false);
    if taken {

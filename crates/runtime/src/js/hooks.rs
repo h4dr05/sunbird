@@ -236,7 +236,7 @@ fn register<'js>(
    after: Option<Function<'js>>,
 ) -> rquickjs::Result<()> {
    let event = event_of(ctx, sig, permissions)?;
-   gateway::install(event);
+   gateway::install(event, gateway::Owner::Js);
    ctx.userdata::<Registry<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
       .hooks

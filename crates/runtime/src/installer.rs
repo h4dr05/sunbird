@@ -15,7 +15,6 @@ use rquickjs::{
 
 use crate::{
    Error,
-   Header,
    fetch,
    js::SourceError,
 };
@@ -128,7 +127,11 @@ pub fn name_of(url: &str, path: &[&str], repo: Option<&str>) -> Result<String, E
    let (file, folders) = path.split_last().ok_or_else(bad)?;
    let stem = match file.rsplit_once('.') {
       None => *file,
-      Some((stem, extension)) if extension.eq_ignore_ascii_case("js") => stem,
+      Some((stem, extension))
+         if extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("wasm") =>
+      {
+         stem
+      },
       Some((_, "ts" | "tsx" | "mts" | "cts")) => {
          return Err(Error::PluginTypeScript {
             name: (*file).to_owned(),
@@ -291,16 +294,17 @@ pub enum Replaced {
 }
 
 impl Replaced {
-   /// What installing `source` does to `previous`, a plugin of the same name.
+   /// What installing version `to` does to `previous`, a plugin of the same
+   /// name.
    #[must_use]
-   pub fn of(previous: Option<&crate::PluginInfo>, source: &str) -> Self {
+   pub fn of(previous: Option<&crate::PluginInfo>, to: Option<String>) -> Self {
       match previous {
          None => Self::Nothing,
          Some(previous) if !previous.installed => Self::Bundled,
          Some(previous) => {
             Self::Installed {
                from: previous.header.version.clone(),
-               to:   Header::from(source).version,
+               to,
             }
          },
       }

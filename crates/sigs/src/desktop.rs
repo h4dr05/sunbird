@@ -840,6 +840,7 @@ pub struct StyleOffsets {
    /// `Option<bool>`: a box scrolling one axis keeps the other axis's wheel
    /// for its parents. Builds from before it may not print.
    pub restrict_scroll: Option<usize>,
+   pub overflow_y:      usize,
    pub position:        usize,
    pub flex_wrap:       usize,
    pub display:         usize,
@@ -854,6 +855,7 @@ pub struct StyleOffsets {
    pub gap:             [usize; 2],
    pub size:            [usize; 2],
    pub min_size:        [usize; 2],
+   pub max_size:        [usize; 2],
 }
 
 /// `gpui::Div`: its size, `SmallVec<[AnyElement; 2]>` children, and boxed
@@ -962,6 +964,7 @@ fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
 
 /// [`StyleOffsets`] from `StyleRefinement`'s fields by name, as either
 /// architecture's `Debug` reader returns them, checked against its size.
+#[expect(clippy::too_many_lines, reason = "one line per StyleRefinement field")]
 pub(crate) fn style_from_fields(
    fields: &HashMap<String, usize>,
    bytes: usize,
@@ -1000,6 +1003,7 @@ pub(crate) fn style_from_fields(
       border_color: get("border_color")?,
       overflow_x: get("overflow.x")?,
       restrict_scroll: fields.get("restrict_scroll_to_axis").copied(),
+      overflow_y: get("overflow.y")?,
       position: get("position")?,
       flex_wrap: get("flex_wrap")?,
       display: get("display")?,
@@ -1018,6 +1022,7 @@ pub(crate) fn style_from_fields(
       gap: axes("gap")?,
       size: axes("size")?,
       min_size: axes("min_size")?,
+      max_size: axes("max_size")?,
    };
    // The widest value the runtime writes into each field: `Option<Hsla>` is
    // 20 bytes, `Option<Background>` 0x48, a `SharedString` 24, a length 8.
@@ -1034,6 +1039,7 @@ pub(crate) fn style_from_fields(
       (style.border_color, 20),
       (style.overflow_x, 1),
       (style.restrict_scroll.unwrap_or_default(), 1),
+      (style.overflow_y, 1),
       (style.position, 1),
       (style.flex_wrap, 1),
       (style.display, 1),
@@ -1049,6 +1055,7 @@ pub(crate) fn style_from_fields(
       &style.gap,
       &style.size,
       &style.min_size,
+      &style.max_size,
    ]
    .into_iter()
    .flatten()

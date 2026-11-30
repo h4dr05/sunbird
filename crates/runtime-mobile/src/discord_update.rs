@@ -25,6 +25,7 @@ use std::{
 };
 
 use patcher::{
+   Bundled,
    LOADER,
    Library,
    PackageName,
@@ -34,7 +35,10 @@ use patcher::{
    manifest::Info,
    zip,
 };
-use phoenix_runtime::fetch;
+use phoenix_runtime::{
+   Code,
+   fetch,
+};
 use phoenix_sigs::PLUGIN_BUNDLE;
 use sha2::{
    Digest,
@@ -441,7 +445,11 @@ fn update(build: &Build) -> Result<(), String> {
    let plugins = phoenix_runtime::plugins()
       .into_iter()
       .filter_map(|plugin| {
-         phoenix_runtime::bundled_source(&plugin.name).map(|source| (plugin.name, source))
+         let bundled = match phoenix_runtime::bundled(&plugin.name)? {
+            Code::Js(source) => Bundled::Js(source),
+            Code::Wasm(bytes) => Bundled::Wasm(bytes),
+         };
+         Some((plugin.name, bundled))
       })
       .collect();
    // `wanted` puts the ABI split second.

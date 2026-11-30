@@ -23,6 +23,7 @@ const PREMIUM_LOCKED: u8 = 2;
 const USABLE: u8 = 0xFF;
 
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
+static WASM_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The original check and the context's intention offset.
 static CHECK: OnceLock<(CheckFn, usize)> = OnceLock::new();
 
@@ -58,12 +59,18 @@ pub fn unlock(on: bool) {
    UNLOCKED.store(on, Ordering::Release);
 }
 
+/// [`unlock`] for wasm plugins, which hold it apart from JS ones.
+pub fn unlock_wasm(on: bool) {
+   WASM_UNLOCKED.store(on, Ordering::Release);
+}
+
 extern "C" fn unavailable_reason(emoji: *const u8, context: *const u8) -> u8 {
    // The jump is written just before `CHECK` is set, all before Discord runs.
    let &(original, intention) = CHECK.wait();
    // SAFETY: the trampoline runs the original check with Phoenix's arguments.
    let reason = unsafe { original(emoji, context) };
-   if reason != PREMIUM_LOCKED || !UNLOCKED.load(Ordering::Acquire) {
+   let unlocked = UNLOCKED.load(Ordering::Acquire) || WASM_UNLOCKED.load(Ordering::Acquire);
+   if reason != PREMIUM_LOCKED || !unlocked {
       return reason;
    }
    // SAFETY: Phoenix passes a live context, and the original just read this

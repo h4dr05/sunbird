@@ -11,6 +11,7 @@
 //!   on a worker, and their results reach the screen as follow-up batches.
 
 mod aids;
+pub mod double_tap;
 pub mod banners;
 pub mod commands;
 mod emoji;
@@ -26,7 +27,9 @@ mod sink;
 mod slots;
 mod tabs;
 pub mod targets;
+pub mod tree;
 mod tints;
+pub mod wasm;
 mod worker;
 
 use std::{
@@ -53,6 +56,7 @@ use std::{
    time::Instant,
 };
 
+use phoenix_runtime::PageNode;
 use phoenix_ui_mobile::{
    Node,
    Op,
@@ -165,6 +169,11 @@ pub enum Outcome {
    Shown(bool),
    /// A profile tab's page.
    Page(Vec<Block>),
+   /// A wasm profile tab's page, drawn from its tree as phone page `page`.
+   Tree {
+      page: u32,
+      root: PageNode,
+   },
 }
 
 /// A piece of a profile tab's page. `handler` indexes the callbacks the
@@ -300,6 +309,15 @@ enum Handler {
    PageBack(u32),
    /// Action button on a plugin full-screen page.
    PageButton { page: u32, index: u32 },
+   /// A press on node `key` of a wasm plugin's page, a toggle's with the
+   /// state it turns to.
+   Tree {
+      page:   u32,
+      key:    u32,
+      toggle: Option<bool>,
+   },
+   /// A text box on a wasm plugin's page.
+   TreeInput { page: u32, key: u32 },
    /// Tap on an in-app notification banner card.
    BannerPress(u32),
    /// Tap on an in-app notification banner's dismiss button.
@@ -395,6 +413,10 @@ struct Patches {
    interceptors:   usize,
    pickers:        usize,
    sticker_picks:  usize,
+   /// Whether a wasm plugin takes emoji presses.
+   wasm_emoji:     bool,
+   /// Whether a wasm plugin takes sticker presses.
+   wasm_stickers:  bool,
    event_hooks:    Vec<EventHookMeta>,
    node_watchers:  Vec<NodeWatcher>,
    prop_rules:     Vec<PropPatch>,
@@ -452,6 +474,8 @@ struct Patches {
    banner_queue:   BannerQueue,
    /// Tap actions for currently visible in-app notification banners, by id.
    banner_actions: HashMap<u32, BannerAction>,
+   /// The tree drawn on each open wasm page, by page.
+   trees:          HashMap<u32, pages::Shown>,
 }
 
 static ROOT_ID: AtomicI32 = AtomicI32::new(0);
@@ -486,6 +510,16 @@ pub fn remember_original(shown: String, original: String) {
 
 fn patches() -> MutexGuard<'static, Patches> {
    PATCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The channel on screen and the signed-in user, from Phoenix's store.
+pub fn here() -> phoenix_runtime::Here {
+   let context = worker::press_context(&Place::Screen);
+   phoenix_runtime::Here {
+      channel: context.channel_id,
+      guild:   None,
+      me:      context.current_user_id,
+   }
 }
 
 /// Hooks the UI bridge and starts the worker that runs plugin callbacks.
@@ -684,8 +718,11 @@ pub fn set_emoji_pickers(count: usize) {
    if count > 0 {
       ACTIVE.store(true, Ordering::Release);
    }
-   patches().pickers = count;
-   emoji::unlock(count > 0);
+   let mut state = patches();
+   state.pickers = count;
+   let unlocked = state.takes_emoji();
+   drop(state);
+   emoji::unlock(unlocked);
 }
 
 /// How many `onStickerPick` handlers plugins hold, so sticker presses in the
@@ -695,6 +732,31 @@ pub fn set_sticker_pickers(count: usize) {
       ACTIVE.store(true, Ordering::Release);
    }
    patches().sticker_picks = count;
+}
+
+/// Whether a wasm plugin takes `picker`'s presses.
+pub fn set_wasm_picker(picker: phoenix_runtime::Picker, on: bool) {
+   if on {
+      ACTIVE.store(true, Ordering::Release);
+   }
+   let mut state = patches();
+   match picker {
+      phoenix_runtime::Picker::Emoji => state.wasm_emoji = on,
+      phoenix_runtime::Picker::Sticker => state.wasm_stickers = on,
+   }
+   let unlocked = state.takes_emoji();
+   drop(state);
+   emoji::unlock(unlocked);
+}
+
+impl Patches {
+   const fn takes_emoji(&self) -> bool {
+      self.pickers > 0 || self.wasm_emoji
+   }
+
+   const fn takes_stickers(&self) -> bool {
+      self.sticker_picks > 0 || self.wasm_stickers
+   }
 }
 
 /// Drops everything `plugin` added.

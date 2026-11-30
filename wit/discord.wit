@@ -2,13 +2,55 @@ package sunbird:plugin@0.1.0;
 
 /// Needs the `discord-read` grant. Requests go out as the user, through the client's own session.
 interface discord {
+   use types.{snowflake};
+
    enum method { get, post, put, patch, delete }
+
+   /// A path the typed endpoints miss: it starts with `prefix` and, when set, ends with `suffix`,
+   /// both before any query.
+   record pattern {
+      prefix: string,
+      suffix: option<string>,
+   }
+
+   /// The API endpoints a route can name. The host matches the path and parses its ids.
+   variant endpoint {
+      /// `/channels/{channel}/messages`
+      messages,
+      /// `/channels/{channel}/messages/{message}`
+      message,
+      /// `/channels/{channel}/messages/search` and `/guilds/{guild}/messages/search`, read with `GET`,
+      /// and the `POST` `search/tabs` under those and `/users/@me/messages`, which newer builds use
+      search,
+      /// `/channels/{channel}/pins` and `/channels/{channel}/messages/pins`
+      pins,
+      /// `/channels/{channel}/attachments`
+      attachments,
+      /// `/channels/{channel}/typing`
+      typing,
+      /// `/users/{user}/profile`
+      profile,
+      /// `/users/{user}/badges`
+      badges,
+      /// `/users/@me/relationships`
+      relationships,
+      /// Any other path. Requests to it carry no parsed ids.
+      path(pattern),
+   }
 
    record request {
       method: method,
-      /// Relative to the API base, like `/users/@me`.
+      /// Relative to the API base, with its query, like `/channels/1/messages?limit=50`.
       path: string,
-      body: option<string>,
+      /// The typed endpoint the path is, never `path`.
+      endpoint: option<endpoint>,
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      message: option<snowflake>,
+      /// `@me` is the signed-in user's id.
+      user: option<snowflake>,
+      /// Decoded query pairs, in order.
+      query: list<tuple<string, string>>,
    }
 
    record response {
@@ -25,9 +67,7 @@ interface discord {
 
    record route {
       method: option<method>,
-      prefix: option<string>,
-      suffix: option<string>,
-      contains: option<string>,
+      endpoint: endpoint,
    }
 
    /// Dropping it stops the calls. No interceptor sees `/auth/*` or `/oauth2/*`, whose bodies carry
@@ -40,13 +80,15 @@ interface discord {
 }
 
 interface discord-handler {
-   use discord.{request, response};
+   use discord.{request};
+   use entities.{body};
 
-   on-response: async func(tag: u32, request: request, response: response);
+   on-response: async func(tag: u32, request: request, status: u16, body: borrow<body>);
 }
 
 /// Needs the `discord-write` grant.
 interface discord-write {
+   use types.{snowflake};
    use discord.{interceptor, request-error, response, route};
 
    enum write-method { post, put, patch, delete }
@@ -59,19 +101,34 @@ interface discord-write {
    }
 
    send: async func(request: write) -> result<response, request-error>;
+   /// Runs one of the client's own named commands, like `list_guilds`, with a JSON object of
+   /// arguments, and returns its JSON result. Desktop only. Many act as the account.
+   command: async func(name: string, args: string) -> result<string, string>;
+   /// Opens Discord's own authorize screen for OAuth2 application `client-id` and returns the
+   /// redirect URL (`redirect-uri?code=...`) once the user approves, within 10 minutes. The URL
+   /// holds a credential.
+   authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
    intercept-requests: func(tag: u32, route: route) -> interceptor;
    intercept-responses: func(tag: u32, route: route) -> interceptor;
 }
 
 interface discord-write-handler {
    use discord.{request, response};
+   use entities.{body};
 
+   /// `keep` sends the body with the handler's edits.
    variant request-verdict {
       keep,
       drop,
-      body(string),
+      replace(string),
    }
 
-   on-request: func(tag: u32, request: request) -> request-verdict;
-   on-response: async func(tag: u32, request: request, response: response) -> option<response>;
+   on-request: func(tag: u32, request: request, body: borrow<body>) -> request-verdict;
+   /// None hands the client the response with the handler's edits to `body`.
+   on-response: async func(
+      tag: u32,
+      request: request,
+      status: u16,
+      body: borrow<body>,
+   ) -> option<response>;
 }

@@ -17,6 +17,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::IconSpec;
 use phoenix_sigs::desktop;
 
 use crate::gpui;
@@ -66,6 +67,20 @@ pub fn register(svg: &str) -> Option<&'static str> {
    icons.insert(path, svg.as_bytes().into());
    drop(icons);
    Some(path)
+}
+
+/// The asset path GPUI's `svg()` draws `icon` from: a plugin's SVG source
+/// filed by [`register`], or one of Discord's own `icons/<Name>.svg` Mana
+/// icons. URL icons have none.
+pub fn path(icon: &IconSpec) -> Option<&'static str> {
+   match icon {
+      IconSpec::Svg(svg) => register(svg),
+      IconSpec::Mana(name) => {
+         let name = crate::context_menu::mana_name(name)?;
+         ready().then(|| gpui::intern_str(&format!("icons/{name}.svg")))
+      },
+      IconSpec::Url(_) => None,
+   }
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {

@@ -1,11 +1,6 @@
 //! `phoenix.fonts` on desktop: Discord's fonts swapped through
 //! [`crate::gpui_font`].
 
-use std::sync::{
-   Mutex,
-   PoisonError,
-};
-
 use rquickjs::{
    Ctx,
    Function,
@@ -13,19 +8,13 @@ use rquickjs::{
    prelude::Opt,
 };
 
-use crate::gpui_font;
-
-/// The plugin whose fonts are showing, so unloading it brings back Discord's.
-static OWNER: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn unload(plugin: &str) {
-   let mut owner = OWNER.lock().unwrap_or_else(PoisonError::into_inner);
-   if owner.as_deref() == Some(plugin) {
-      *owner = None;
-      drop(owner);
-      gpui_font::clear();
-   }
-}
+use crate::{
+   gpui_font,
+   looks::{
+      self,
+      Owner,
+   },
+};
 
 pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let fonts = Object::new(ctx.clone())?;
@@ -45,16 +34,12 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
                .and_then(|o| o.get::<_, Option<String>>(key).ok().flatten())
                .unwrap_or_default()
          };
-         gpui_font::set(&get("main"), &get("mono"));
-         *OWNER.lock().unwrap_or_else(PoisonError::into_inner) = Some(owner.clone());
+         looks::set_fonts(Owner::Js(owner.clone()), &get("main"), &get("mono"));
       })?,
    )?;
    fonts.set(
       "clear",
-      Function::new(ctx.clone(), || {
-         *OWNER.lock().unwrap_or_else(PoisonError::into_inner) = None;
-         gpui_font::clear();
-      })?,
+      Function::new(ctx.clone(), looks::clear_fonts)?,
    )?;
    Ok(fonts)
 }

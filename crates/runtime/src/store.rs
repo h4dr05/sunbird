@@ -10,6 +10,10 @@ use std::{
       Path,
       PathBuf,
    },
+   sync::{
+      Mutex,
+      PoisonError,
+   },
 };
 
 #[cfg(feature = "sqlite")]
@@ -152,6 +156,34 @@ pub fn meta(database: &Path, key: &str) -> Result<Option<String>, StoreError> {
       &[key.to_owned()],
    )?;
    Ok(rows.first("v").and_then(Cell::text).map(str::to_owned))
+}
+
+/// The signed-in user, the `id` of the store's `me` row. It is read once per
+/// account database, since a query from a plugin costs 20 to 30 ms on a phone.
+#[must_use]
+pub fn current_user(files: &Path) -> Option<u64> {
+   #[derive(serde::Deserialize)]
+   struct Me {
+      id: serde_json::Value,
+   }
+
+   static KNOWN: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+   let database = database(files).ok()?;
+   let known = KNOWN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|(path, _)| *path == database)
+      .map(|&(_, id)| id);
+   if known.is_some() {
+      return known;
+   }
+   let id = match serde_json::from_str::<Me>(&meta(&database, "me").ok()??).ok()?.id {
+      serde_json::Value::String(text) => text.parse().ok()?,
+      other => other.as_u64()?,
+   };
+   *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some((database, id));
+   Some(id)
 }
 
 /// Runs `sql` with `args` bound to its `?`s.

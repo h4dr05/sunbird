@@ -288,9 +288,19 @@ mod unix {
       path::Path,
    };
 
+   use base64::{
+      Engine,
+      prelude::BASE64_STANDARD,
+   };
    use misstep::ResultExt;
-   use phoenix_runtime::Plugin;
-   use phoenix_sigs::PLUGIN_BUNDLE;
+   use phoenix_runtime::{
+      Code,
+      Plugin,
+   };
+   use phoenix_sigs::{
+      PLUGIN_BUNDLE,
+      WASM_SUFFIX,
+   };
    use zip::{
       ZipArchive,
       result::ZipError,
@@ -343,11 +353,26 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
-      Ok(plugins
+      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      plugins
          .into_iter()
-         .map(|(name, source)| Plugin { name, source })
-         .collect())
+         .map(|(key, text)| {
+            Ok(match key.strip_suffix(WASM_SUFFIX) {
+               Some(name) => {
+                  Plugin {
+                     name: name.to_owned(),
+                     code: Code::Wasm(BASE64_STANDARD.decode(text).context(key)?),
+                  }
+               },
+               None => {
+                  Plugin {
+                     name: key,
+                     code: Code::Js(text),
+                  }
+               },
+            })
+         })
+         .collect()
    }
 }
 

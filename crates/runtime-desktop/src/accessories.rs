@@ -25,6 +25,12 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::js::Engine;
+use phoenix_runtime::{
+   Decoration,
+   Glyph,
+   Piece,
+   Rendered,
+};
 use phoenix_sigs::locate::{
    message,
    settings,
@@ -87,6 +93,27 @@ pub struct RenderedAccessory {
 }
 
 impl RenderedAccessory {
+   /// What a wasm decorator drew, with its icons registered for drawing.
+   pub fn from_wasm(rendered: &Rendered, end: bool) -> Self {
+      Self {
+         priority: rendered.priority,
+         text: rendered.text(),
+         color: rendered.color(),
+         tint: rendered.tint,
+         icons: rendered.icons().take(8).filter_map(icon_of).collect(),
+         end,
+      }
+   }
+
+   /// One piece of what a wasm decorator drew, with its icons registered.
+   pub fn piece_of(piece: &Piece) -> gpui::Piece {
+      gpui::Piece {
+         text:  piece.text.clone(),
+         color: piece.color,
+         icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+      }
+   }
+
    pub fn piece(&self) -> gpui::Piece {
       gpui::Piece {
          text:  self.text.clone(),
@@ -94,6 +121,24 @@ impl RenderedAccessory {
          icons: self.icons.clone(),
       }
    }
+}
+
+/// `glyph`'s frames registered for drawing, or `None` when none is drawable.
+fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
+   /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
+   const MAX_FRAMES: usize = 60;
+   let frames = glyph
+      .frames
+      .iter()
+      .take(MAX_FRAMES)
+      .map(|svg| crate::icons::register(svg))
+      .collect::<Option<std::sync::Arc<[_]>>>()
+      .filter(|frames| !frames.is_empty())?;
+   Some(gpui::Icon {
+      frames,
+      frame_ms: glyph.frame_ms.clamp(16, 10_000),
+      color: glyph.color,
+   })
 }
 
 #[derive(PartialEq, Eq)]
@@ -112,11 +157,29 @@ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
 static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// JS plugins' `addMessageAccessory` registrations.
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any plugin draws message accessories.
 pub fn active() -> bool {
    ACTIVE_COUNT.load(Ordering::Relaxed) > 0
+      || phoenix_runtime::wasm_decorates(Decoration::MessageContent)
+      || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+}
+
+/// Forgets what was drawn for `message_id`, or for every message, so wasm
+/// decorators are asked again.
+pub fn redecorate(message_id: Option<u64>) {
+   if active() {
+      ensure_worker();
+   }
+   if let Ok(mut map) = CACHE.write() {
+      match message_id {
+         Some(id) => map.remove(id),
+         None => map.clear(),
+      }
+   }
+   invalidate_discord_windows();
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
@@ -209,7 +272,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
             while let Ok(id) = rx.recv() {
                let mut any_visible = false;
                for mid in batch(id, &rx) {
-                  if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+                  if !active() {
                      break;
                   }
                   let Some(revision) = CACHE.read().ok().and_then(|map| {
@@ -221,9 +284,17 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                   }) else {
                      continue;
                   };
-                  let items = phoenix_runtime::engine().map_or_default(|engine| {
+                  let mut items = phoenix_runtime::engine().map_or_default(|engine| {
                      crate::js::ui::render_accessories(&engine, mid, revision)
                   });
+                  // Desktop draws header accessories under the content, like JS ones.
+                  for decoration in [Decoration::MessageContent, Decoration::MessageHeader] {
+                     items.extend(
+                        phoenix_runtime::wasm_decorate(decoration, mid)
+                           .into_iter()
+                           .map(|rendered| RenderedAccessory::from_wasm(&rendered, false)),
+                     );
+                  }
                   let non_empty = !items.is_empty();
                   if publish(mid, items, revision) {
                      any_visible |= non_empty;
@@ -463,7 +534,7 @@ unsafe extern "C" fn build_body_detour(
 /// `msg` and `config` are the live arguments `build` passes to the body
 /// builder.
 unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 || msg.is_null() || config.is_null() {
+   if !active() || msg.is_null() || config.is_null() {
       return build();
    }
 
@@ -557,7 +628,7 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    }
    double_click::wrap_row(sret, message_id);
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 {
+   if !active() {
       return;
    }
 
@@ -686,10 +757,7 @@ mod tests {
 mod arm64 {
    use std::{
       ffi::c_void,
-      sync::{
-         OnceLock,
-         atomic::Ordering,
-      },
+      sync::OnceLock,
    };
 
    use phoenix_hook::image::Image;
@@ -699,8 +767,8 @@ mod arm64 {
    };
 
    use super::{
-      ACTIVE_COUNT,
       RawAnyElement,
+      active,
       decorate,
    };
 
@@ -863,7 +931,7 @@ mod arm64 {
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
       if valid {
-         if ACTIVE_COUNT.load(Ordering::Relaxed) > 0 {
+         if active() {
             decorate(&raw mut out, id);
          }
          crate::double_click::wrap_row(&raw mut out, id);

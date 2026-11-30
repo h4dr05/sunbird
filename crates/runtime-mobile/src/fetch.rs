@@ -29,6 +29,7 @@ use crate::jvm::{
    jni,
    method,
    new_bytes,
+   on_thread_stack,
    read_bytes,
    signature,
    take_exception,
@@ -45,6 +46,10 @@ const CHUNK: i32 = 64 << 10;
 /// Runs on a worker thread. The local frame frees every reference this
 /// creates, since the thread never returns to Java to free them.
 pub fn send(request: &Request) -> Result<Response, FetchError> {
+   on_thread_stack(|| send_here(request)).unwrap_or(Err(JniError::NoVm.into()))
+}
+
+fn send_here(request: &Request) -> Result<Response, FetchError> {
    let env = env().ok_or(JniError::NoVm)?;
    // SAFETY: `env` belongs to this thread, and every call below passes
    // references made on it with the argument types its signature names.

@@ -2,9 +2,10 @@
 //! or plugin bundles that differ from the installed ones. The site publishes
 //! both in `version.json` (`web/tools/bundle-plugins.ts`).
 //!
-//! Plugin updates download each changed `plugins/<name>.js`, verify its CRC-32
-//! against `version.json` and hot-reload it. A loader update is the platform's
-//! ([`crate::Platform::update_loader`]).
+//! Plugin updates download each changed `plugins/<name>.js`, or
+//! `plugins/<name>.wasm` where `version.json` lists one in `wasm_plugins`,
+//! verify its CRC-32 against `version.json` and hot-reload it. A loader
+//! update is the platform's ([`crate::Platform::update_loader`]).
 
 use std::{
    collections::{
@@ -50,6 +51,8 @@ struct Site {
    #[serde(default)]
    launcher_crcs: BTreeMap<String, u32>,
    plugins:       BTreeMap<String, u32>,
+   #[serde(default)]
+   wasm_plugins:  BTreeMap<String, u32>,
 }
 
 /// What the site has that this install lacks.
@@ -65,6 +68,8 @@ pub struct Update {
    pub plugins:       Vec<String>,
    /// Expected CRC-32 for each plugin in [`Self::plugins`].
    pub plugin_crcs:   BTreeMap<String, u32>,
+   /// The plugins in [`Self::plugins`] the site ships as components.
+   pub wasm:          BTreeSet<String>,
 }
 
 /// A plugin the site offers, as `plugins/index.json` lists it.
@@ -74,6 +79,17 @@ pub struct Listed {
    pub description: String,
    #[serde(default)]
    pub warning:     Option<String>,
+   #[serde(default)]
+   pub format:      Format,
+}
+
+/// How the site ships a plugin.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+   #[default]
+   Js,
+   Wasm,
 }
 
 /// The site's plugin list, fetched when the install page first opens.
@@ -205,7 +221,11 @@ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::
    if let Some(version) = found().and_then(|update| update.loader) {
       return Err(crate::Error::LoaderOutdated { version });
    }
-   crate::install(&format!("{ASSETS}plugins/{name}.js"))
+   let wasm = matches!(catalog(), Catalog::Loaded(listed) if listed
+      .iter()
+      .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
+   let extension = if wasm { "wasm" } else { "js" };
+   crate::install(&format!("{ASSETS}plugins/{name}.{extension}"))
 }
 
 /// Whether a plugin that needs loader `min_sunbird` is held back on this one.
@@ -228,15 +248,30 @@ fn query() -> Result<Option<Update>, String> {
    let plugins_wait = loader.is_some() && !updates_loader;
    let mut plugins = Vec::new();
    let mut plugin_crcs = BTreeMap::new();
-   for plugin in crate::plugins() {
-      if !plugins_wait
-         && let Some(&crc) = site.plugins.get(&plugin.name)
-         && crate::source(&plugin.name)
-            .is_some_and(|source| crc32fast::hash(source.as_bytes()) != crc)
-      {
-         plugin_crcs.insert(plugin.name.clone(), crc);
-         plugins.push(plugin.name);
+   let mut wasm = BTreeSet::new();
+   let running = if plugins_wait {
+      Vec::new()
+   } else {
+      crate::plugins()
+   };
+   for plugin in running {
+      let component = site.wasm_plugins.get(&plugin.name);
+      // A site that lists only the JS build predates the component, so a
+      // running component never goes back to it.
+      if component.is_none() && crate::runs_wasm(&plugin.name) {
+         continue;
       }
+      let Some(&crc) = component.or_else(|| site.plugins.get(&plugin.name)) else {
+         continue;
+      };
+      if crate::code_crc(&plugin.name).is_none_or(|running| running == crc) {
+         continue;
+      }
+      if component.is_some() {
+         wasm.insert(plugin.name.clone());
+      }
+      plugin_crcs.insert(plugin.name.clone(), crc);
+      plugins.push(plugin.name);
    }
    LAUNCHERS
       .lock()
@@ -248,6 +283,7 @@ fn query() -> Result<Option<Update>, String> {
       launcher_crcs: site.launcher_crcs,
       plugins,
       plugin_crcs,
+      wasm,
    });
    FOUND
       .lock()
@@ -436,8 +472,7 @@ pub fn apply() {
             if update.plugins.len() == 1 { "" } else { "s" }
          ));
          for name in &update.plugins {
-            let expected_crc = update.plugin_crcs.get(name).copied();
-            match update_plugin(name, expected_crc) {
+            match download(name, &update).and_then(|fetched| install_update(name, fetched)) {
                Ok(()) => {
                   log::info!("ota updated plugin {name}");
                   updated_plugins.push(name.clone());
@@ -478,6 +513,7 @@ fn forget_updated(updated: &[String]) {
       pending
          .plugin_crcs
          .retain(|name, _| !updated.contains(name));
+      pending.wasm.retain(|name| !updated.contains(name));
       if pending.loader.is_none() && pending.plugins.is_empty() {
          *guard = None;
       }
@@ -496,7 +532,11 @@ fn restore_permissions(update: &Update) -> Vec<String> {
          .is_ok_and(|permissions| !permissions.declared().is_empty())
    };
    let mut restored = Vec::new();
-   for name in &update.plugins {
+   for name in update
+      .plugins
+      .iter()
+      .filter(|name| !update.wasm.contains(*name))
+   {
       if crate::source(name).is_none_or(|source| declares(&source)) {
          continue;
       }
@@ -505,7 +545,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
             if !declares(&source) {
                return Ok(false);
             }
-            install_update(name, source).map(|()| true)
+            install_update(name, Fetched::Js(source)).map(|()| true)
          });
       match installed {
          Ok(true) => restored.push(name.clone()),
@@ -516,43 +556,71 @@ fn restore_permissions(update: &Update) -> Vec<String> {
    restored
 }
 
-fn update_plugin(name: &str, expected_crc: Option<u32>) -> Result<(), String> {
-   install_update(name, download_plugin(name, expected_crc)?)
+/// A plugin as the site ships it.
+enum Fetched {
+   Js(String),
+   Wasm(Vec<u8>),
 }
 
-fn install_update(name: &str, source: String) -> Result<(), String> {
-   if let Some(min) = crate::Header::from(source.as_str()).min_sunbird
+/// Downloads `name` in the form `update` lists it.
+fn download(name: &str, update: &Update) -> Result<Fetched, String> {
+   let crc = update.plugin_crcs.get(name).copied();
+   if update.wasm.contains(name) {
+      return download_component(name, crc).map(Fetched::Wasm);
+   }
+   download_plugin(name, crc).map(Fetched::Js)
+}
+
+fn install_update(name: &str, fetched: Fetched) -> Result<(), String> {
+   if let Fetched::Js(source) = &fetched
+      && let Some(min) = crate::Header::from(source.as_str()).min_sunbird
       && outdated(&min)
    {
       return Err(format!("needs Sunbird {min}, update Sunbird first"));
    }
-   same_reach(name, &source)?;
-   crate::save_source(name, source).map_err(|err| err.to_string())
+   vet(name, &fetched)?;
+   match fetched {
+      Fetched::Js(source) => crate::save_source(name, source).map_err(|err| err.to_string()),
+      Fetched::Wasm(bytes) => save_component(name, bytes),
+   }
+}
+
+/// Refuses `fetched` as plugin `name` where it reaches past [`same_reach`].
+fn vet(name: &str, fetched: &Fetched) -> Result<(), String> {
+   let newer = match fetched {
+      Fetched::Js(source) => {
+         source
+            .parse::<Permissions>()
+            .map_err(|err| err.to_string())?
+      },
+      Fetched::Wasm(bytes) => crate::component_reach(name, bytes).map_err(|err| err.to_string())?,
+   };
+   same_reach(name, &newer)
+}
+
+fn save_component(name: &str, bytes: Vec<u8>) -> Result<(), String> {
+   crate::save_wasm(name, bytes).map_err(|err| err.to_string())
 }
 
 /// Refuses an update that declares more than the running copy and the
 /// bundled one, since the user agreed only to what those reach. A running
 /// copy that declares nothing was installed before the `@permissions` line,
 /// so its update takes what it declares.
-fn same_reach(name: &str, source: &str) -> Result<(), String> {
-   let Some(running) = crate::source(name) else {
+fn same_reach(name: &str, newer: &Permissions) -> Result<(), String> {
+   let Some(current) = crate::reach(name) else {
       return Ok(());
    };
-   let newer = source
-      .parse::<Permissions>()
-      .map_err(|err| err.to_string())?;
    let parse = |copy: &str| {
       copy
          .parse::<Permissions>()
          .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new()))
    };
-   let current = parse(&running);
    if current.declared().is_empty() {
       return Ok(());
    }
-   let mut added = current.widened(&newer);
+   let mut added = current.widened(newer);
    if let Some(bundled) = crate::bundled_source(name) {
-      let past_bundled = parse(&bundled).widened(&newer);
+      let past_bundled = parse(&bundled).widened(newer);
       added.retain(|permission| past_bundled.contains(permission));
    }
    if added.is_empty() {
@@ -612,6 +680,13 @@ pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, 
    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
 }
 
+/// The site's `plugins/<name>.wasm`, checked against its CRC-32.
+fn download_component(name: &str, expected_crc: Option<u32>) -> Result<Vec<u8>, String> {
+   let asset = format!("{name}.wasm");
+   let expected = expected_crc.ok_or_else(|| format!("{asset}: version.json lists no CRC-32"))?;
+   download_verified(&asset, crate::WASM_MAGIC, expected)
+}
+
 /// Where plugins for a loader not installed yet wait, with that loader's
 /// version in [`STAGED_FOR`].
 const STAGED: &str = "plugins.next";
@@ -638,12 +713,14 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
    }
    let mut failed = Vec::new();
    for name in &update.plugins {
-      let staged =
-         download_plugin(name, update.plugin_crcs.get(name).copied()).and_then(|source| {
-            same_reach(name, &source)?;
-            atomic_file::replace(&dir.join(format!("{name}.js")), source.as_bytes())
-               .map_err(|err| err.to_string())
-         });
+      let staged = download(name, update).and_then(|fetched| {
+         vet(name, &fetched)?;
+         let (file, bytes) = match &fetched {
+            Fetched::Js(source) => (format!("{name}.js"), source.as_bytes()),
+            Fetched::Wasm(bytes) => (format!("{name}.wasm"), bytes.as_slice()),
+         };
+         atomic_file::replace(&dir.join(file), bytes).map_err(|err| err.to_string())
+      });
       match staged {
          Ok(()) => log::info!("staged plugin {name} for {version}"),
          Err(err) => {
@@ -662,12 +739,15 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
 /// A local edit or uninstall supersedes a staged update, including one
 /// retained after a failed startup adoption.
 pub fn discard_staged(home: &Path, name: &str) -> Result<(), crate::Error> {
-   let path = home.join(STAGED).join(format!("{name}.js"));
-   match fs::remove_file(&path) {
-      Ok(()) => Ok(()),
-      Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-      Err(err) => Err(crate::io_error(&path)(err)),
+   for extension in ["js", "wasm"] {
+      let path = home.join(STAGED).join(format!("{name}.{extension}"));
+      match fs::remove_file(&path) {
+         Ok(()) => {},
+         Err(err) if err.kind() == ErrorKind::NotFound => {},
+         Err(err) => return Err(crate::io_error(&path)(err)),
+      }
    }
+   Ok(())
 }
 
 /// Moves the plugins staged for this loader, or an older one, into `plugins`.
@@ -708,14 +788,30 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
          },
       };
       let path = entry.path();
-      if path.extension().is_none_or(|extension| extension != "js") {
+      let Some(component) = path.extension().and_then(|extension| {
+         match extension.to_str()? {
+            "js" => Some(false),
+            "wasm" => Some(true),
+            _ => None,
+         }
+      }) else {
          continue;
-      }
+      };
       let moved = entry.file_type().and_then(|kind| {
          if !kind.is_file() {
             return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
          }
-         fs::rename(&path, plugins.join(entry.file_name()))
+         fs::rename(&path, plugins.join(entry.file_name()))?;
+         // The component replaces the plugin's JS build, which would otherwise
+         // stay on disk.
+         if component {
+            let js = plugins.join(path.with_extension("js").file_name().unwrap_or_default());
+            match fs::remove_file(js) {
+               Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+               _ => {},
+            }
+         }
+         Ok(())
       });
       if let Err(err) = moved {
          failed = true;
@@ -746,6 +842,7 @@ mod tests {
          launcher_crcs: BTreeMap::new(),
          plugins:       Vec::new(),
          plugin_crcs:   BTreeMap::new(),
+         wasm:          BTreeSet::new(),
       }
    }
 

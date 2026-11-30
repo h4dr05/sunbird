@@ -2,6 +2,7 @@ package sunbird:plugin@0.1.0;
 
 interface settings {
    use types.{icon};
+   use tweaks.{tweak};
 
    record choice {
       value: string,
@@ -13,8 +14,21 @@ interface settings {
       default: string,
    }
 
+   /// What a switch holds while it is on. The host lets it go when the switch goes off or the
+   /// plugin stops.
+   variant hold {
+      tweak(tweak),
+      /// Views with this accessibility id, as `tweaks.hide`.
+      hide(string),
+   }
+
+   record switch-spec {
+      default: bool,
+      holds: option<hold>,
+   }
+
    variant kind {
-      switch(bool),
+      switch(switch-spec),
       text(string),
       multiline(string),
       /// Masked on screen and scrubbed from the plugin's log lines.

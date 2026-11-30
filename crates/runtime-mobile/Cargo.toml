@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+base64            = { workspace = true }
 flub              = { workspace = true }
 log               = { workspace = true }
 memchr            = { workspace = true }

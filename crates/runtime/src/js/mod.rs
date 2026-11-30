@@ -69,7 +69,6 @@ use crate::{
    Chosen,
    Error,
    Header,
-   Plugin,
    PluginInfo,
    PluginState,
    STATE,
@@ -584,7 +583,7 @@ impl Engine {
          for (event, list) in hooks.iter_mut() {
             list.retain(|hook| hook.plugin != name);
             if list.is_empty() {
-               gateway::uninstall(*event);
+               gateway::uninstall(*event, gateway::Owner::Js);
             }
          }
          hooks.retain(|_, list| !list.is_empty());
@@ -678,6 +677,13 @@ impl Engine {
       outcome
    }
 
+   /// Unloads `name` for its wasm build, which keeps its settings and replaces
+   /// a bundled copy too.
+   pub fn hand_over(&mut self, name: &str) {
+      self.unload(name);
+      self.plugins.remove(name);
+   }
+
    pub fn reload(&mut self, name: &str) {
       if self
          .plugins
@@ -700,15 +706,30 @@ impl Engine {
             disabled.insert(name.clone());
          }
       }
+      let wasm = crate::wasm::host().map(|host| {
+         let (on, off) = host.toggled();
+         enabled.extend(on);
+         disabled.extend(off);
+         host.chosen()
+      });
       let remote_shell = crate::remote_shell_enabled();
       let json = self.with(|ctx| {
          let registry = ctx.userdata::<Registry<'_>>();
          let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
          let empty = BTreeMap::new();
+         let js = chosen.as_deref().unwrap_or(&empty);
+         let settings = match wasm {
+            Some(wasm) if !wasm.is_empty() => {
+               let mut merged = js.clone();
+               merged.extend(wasm);
+               Cow::Owned(merged)
+            },
+            _ => Cow::Borrowed(js),
+         };
          serde_json::to_vec(&Choices {
             disabled,
             enabled,
-            settings: Cow::Borrowed(chosen.as_deref().unwrap_or(&empty)),
+            settings,
             staff: crate::staff_enabled(),
             remote_shell,
          })
@@ -1044,7 +1065,10 @@ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
    clippy::significant_drop_tightening,
    reason = "plugins load under one engine lock so no gateway event sees a half-loaded set"
 )]
-pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<String>, Error> {
+pub fn load_plugins(
+   state: &'static State,
+   bundled: Vec<(String, String)>,
+) -> Result<Vec<String>, Error> {
    let choices_path = state.choices_path();
    let choices = match fs::read(&choices_path) {
       Ok(bytes) => {
@@ -1064,9 +1088,7 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
 
    let mut plugins = bundled
       .into_iter()
-      .map(|plugin| {
-         (plugin.name, Loaded::new(plugin.source, Origin::Bundled))
-      })
+      .map(|(name, source)| (name, Loaded::new(source, Origin::Bundled)))
       .collect::<BTreeMap<String, Loaded>>();
    for (name, source) in installed(&state.plugins_dir())? {
       match plugins.get_mut(&name) {
@@ -1076,6 +1098,14 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
          },
       }
    }
+   let dir = state.plugins_dir();
+   plugins.retain(|name, _| {
+      let replaced = dir.join(format!("{name}.wasm")).exists();
+      if replaced {
+         log::info!("{name}: the .wasm build replaces the .js one");
+      }
+      !replaced
+   });
    for (name, loaded) in &mut plugins {
       let enabled = if Header::from(loaded.source.as_str()).default_off {
          choices.enabled.contains(name)

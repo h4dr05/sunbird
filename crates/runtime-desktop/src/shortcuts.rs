@@ -15,6 +15,25 @@ use phoenix_ui_desktop::Shortcut;
 /// The keys plugins registered, each with how many handlers hold it.
 static KEYS: Mutex<Vec<(Shortcut, usize)>> = Mutex::new(Vec::new());
 static WORKER: OnceLock<mpsc::Sender<Shortcut>> = OnceLock::new();
+/// The wasm plugins' shortcuts by their ids.
+static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
+
+/// Holds `shortcut` for wasm shortcut `id`.
+pub fn hold_wasm(id: u64, shortcut: Shortcut) {
+   hold(shortcut);
+   WASM.lock().unwrap_or_else(PoisonError::into_inner).push((id, shortcut));
+}
+
+/// Lets wasm shortcut `id` go.
+pub fn release_wasm(id: u64) {
+   let mut wasm = WASM.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(at) = wasm.iter().position(|(held, _)| *held == id) else {
+      return;
+   };
+   let (_, shortcut) = wasm.remove(at);
+   drop(wasm);
+   release(shortcut);
+}
 
 /// Starts taking `shortcut` from Discord, until the matching [`release`].
 pub fn hold(shortcut: Shortcut) {
@@ -55,6 +74,16 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
             while let Ok(shortcut) = rx.recv() {
                if let Some(engine) = phoenix_runtime::engine() {
                   crate::js::ui::run_shortcut(&engine, shortcut);
+               }
+               let ids = WASM
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .iter()
+                  .filter(|(_, held)| *held == shortcut)
+                  .map(|(id, _)| *id)
+                  .collect::<Vec<_>>();
+               for id in ids {
+                  phoenix_runtime::wasm_button_pressed(id);
                }
             }
          });

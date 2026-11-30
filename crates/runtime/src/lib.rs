@@ -6,11 +6,16 @@
 //! a plugin's hook turns its event on.
 
 use std::{
+   collections::{
+      BTreeMap,
+      BTreeSet,
+   },
    path::{
       Path,
       PathBuf,
    },
    sync::{
+      Arc,
       Mutex,
       OnceLock,
       atomic::{
@@ -32,6 +37,8 @@ use phoenix_sigs::{
    },
 };
 
+use crate::permissions::Permissions;
+
 mod atomic_file;
 pub mod console;
 pub mod debug;
@@ -48,10 +55,41 @@ pub mod remote;
 pub mod store;
 pub mod traffic;
 pub mod update;
+pub mod wasm;
 
 pub use platform::{
+   ButtonSpec,
+   ChoiceSpec,
+   Decoration,
+   Face,
+   Gesture,
+   Glyph,
+   Here,
+   Holding,
+   IconSpec,
+   Look,
+   LookError,
+   MountSlot,
    Notice,
+   Align,
+   ButtonStyle,
+   PageEvent,
+   PageKind,
+   PageNode,
+   PageSpec,
+   Picker,
+   Piece,
+   Space,
+   TextStyle,
+   ThemeInfo,
    Platform,
+   Rendered,
+   ShortcutSpec,
+   Tweak,
+   UiRefusal,
+   WasmAction,
+   WasmDecorator,
+   WasmTab,
 };
 
 #[derive(Debug, flub::Error)]
@@ -88,7 +126,7 @@ pub enum Error {
    PluginGitHubPage { url: String },
    #[error("{url}: the gist has {found} .js files, link one with its #file- anchor")]
    PluginGist { url: String, found: usize },
-   #[error("{name}: plugin files are .js files")]
+   #[error("{name}: plugin files are .js or .wasm files")]
    PluginFile { name: String },
    #[error("{name}: the download is a web page, not a plugin")]
    PluginPage { name: String },
@@ -108,6 +146,8 @@ pub enum Error {
       name:  String,
       error: js::SourceError,
    },
+   #[error(transparent)]
+   Wasm(#[source] wasm::WasmError),
    #[error("{url}: the download is not UTF-8 text")]
    NotUtf8 { url: String },
    #[error(transparent)]
@@ -145,11 +185,21 @@ pub fn set_platform(platform: &'static dyn Platform) {
    let _ = PLATFORM.set(platform);
 }
 
-/// A plugin bundle, an esbuild IIFE that receives the `phoenix` API.
+/// A plugin the patcher bundled into the app.
 pub struct Plugin {
-   pub name:   String,
-   pub source: String,
+   pub name: String,
+   pub code: Code,
 }
+
+pub enum Code {
+   /// An esbuild IIFE that receives the `phoenix` API.
+   Js(String),
+   /// A component built by `plugin-pack`.
+   Wasm(Vec<u8>),
+}
+
+/// The first bytes of every wasm module and component.
+pub const WASM_MAGIC: &[u8] = b"\0asm";
 
 #[derive(Clone, Debug)]
 pub enum PluginState {
@@ -307,9 +357,31 @@ pub fn intercept_request(
    path: &str,
    body: &[u8],
 ) -> discord::RequestAction {
-   engine().map_or(discord::RequestAction::Pass, |engine| {
-      engine.intercept_request(matched, method, path, body)
-   })
+   let (wasm, matched) = matched
+      .iter()
+      .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
+   let js = if matched.is_empty() {
+      discord::RequestAction::Pass
+   } else {
+      engine().map_or(discord::RequestAction::Pass, |engine| {
+         engine.intercept_request(&matched, method, path, body)
+      })
+   };
+   if !wasm.is_empty() {
+      return match js {
+         discord::RequestAction::Drop => discord::RequestAction::Drop,
+         discord::RequestAction::Pass => {
+            wasm::imports::intercept_request(&wasm, method, path, body)
+         },
+         discord::RequestAction::Replace(body) => {
+            match wasm::imports::intercept_request(&wasm, method, path, &body) {
+               discord::RequestAction::Pass => discord::RequestAction::Replace(body),
+               other => other,
+            }
+         },
+      };
+   }
+   js
 }
 
 /// Runs matching `phoenix.discord.onResponse` hooks (sync or async) on an
@@ -323,11 +395,155 @@ pub fn intercept_response(
    body: Vec<u8>,
    done: std::sync::mpsc::Sender<(i32, Vec<u8>)>,
 ) {
-   if let Some(engine) = engine() {
+   let (wasm, matched) = matched
+      .into_iter()
+      .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
+   let done = if wasm.is_empty() {
+      done
+   } else {
+      let (js_done, js_result) = std::sync::mpsc::channel::<(i32, Vec<u8>)>();
+      let (method, path) = (method.clone(), path.clone());
+      let chained = std::thread::Builder::new()
+         .name("sunbird-wasm-response".to_owned())
+         .spawn(move || {
+            let Ok((status, body)) = js_result.recv() else {
+               return;
+            };
+            let _ = done.send(wasm::imports::intercept_response(
+               &wasm, &method, &path, status, body,
+            ));
+         });
+      if let Err(err) = chained {
+         log::error!("wasm response hooks skipped: {err}");
+      }
+      js_done
+   };
+   if matched.is_empty() {
+      let _ = done.send((status, body));
+   } else if let Some(engine) = engine() {
       engine.intercept_response(matched, method, path, status, body, done);
    } else {
       let _ = done.send((status, body));
    }
+}
+
+/// The wasm host when it runs plugin `name`.
+fn wasm_owner(name: &str) -> Option<&'static wasm::Host> {
+   wasm::host().filter(|host| host.owns(name))
+}
+
+/// The CRC-32 of the code plugin `name` runs, its component or its JS source.
+#[must_use]
+pub fn code_crc(name: &str) -> Option<u32> {
+   if let Some(host) = wasm_owner(name) {
+      return host.code(name).map(|code| crc32fast::hash(&code));
+   }
+   source(name).map(|source| crc32fast::hash(source.as_bytes()))
+}
+
+/// Whether plugin `name` runs as a wasm component.
+#[must_use]
+pub fn runs_wasm(name: &str) -> bool {
+   wasm_owner(name).is_some()
+}
+
+/// What plugin `name` may reach as it runs now.
+#[must_use]
+pub fn reach(name: &str) -> Option<Arc<Permissions>> {
+   if let Some(host) = wasm_owner(name) {
+      return host.permissions(name);
+   }
+   let source = source(name)?;
+   Some(Arc::new(
+      source
+         .parse::<Permissions>()
+         .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new())),
+   ))
+}
+
+/// What component `bytes` would reach as plugin `name`.
+pub fn component_reach(name: &str, bytes: &[u8]) -> Result<Permissions, Error> {
+   wasm::grants_of(name, bytes).map_err(Error::Wasm)
+}
+
+/// Whether a wasm plugin wants to see outgoing messages.
+#[must_use]
+pub fn wasm_intercepts_sends() -> bool {
+   wasm::imports::intercepts_sends()
+}
+
+/// `text` after the wasm send hooks, or `None` when one drops the send.
+#[must_use]
+pub fn wasm_on_send(text: String, channel: Option<&str>) -> Option<String> {
+   wasm::imports::on_send(text, channel)
+}
+
+/// Whether a wasm plugin draws at `decoration`.
+#[must_use]
+pub fn wasm_decorates(decoration: Decoration) -> bool {
+   wasm::decorations::active(decoration)
+}
+
+/// What every wasm decorator at `decoration` draws for `id`, by priority.
+/// Blocks on each plugin, so call it off Discord's UI threads.
+#[must_use]
+pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
+   wasm::decorations::render(decoration, id)
+}
+
+/// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so
+/// call it off Discord's UI threads.
+#[must_use]
+pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
+   wasm::decorations::render_one(decorator, id)
+}
+
+/// Whether wasm action `action` shows for `message`, the message's JSON as
+/// Phoenix cached it. Blocks on its plugin, so call it off Discord's UI
+/// threads.
+#[must_use]
+pub fn wasm_action_visible(action: u64, message: &str) -> bool {
+   wasm::actions::visible(action, message)
+}
+
+/// What a wasm plugin puts in the message box for a press on custom emoji
+/// `emoji` in the picker, `None` to let Discord handle it. Blocks.
+#[must_use]
+pub fn wasm_emoji_pick(emoji: u64, channel: Option<u64>) -> Option<String> {
+   wasm::picks::emoji(emoji, channel)
+}
+
+/// Whether a wasm plugin took the pick of sticker `sticker`. Blocks.
+#[must_use]
+pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
+   wasm::picks::sticker(sticker, channel)
+}
+
+/// What the wasm plugins asking about double taps start on `message`, the
+/// message's JSON. Blocks on each plugin in turn.
+#[must_use]
+pub fn wasm_double_tap(message: &str) -> Option<Gesture> {
+   wasm::actions::double_tapped(message)
+}
+
+/// Passes what the user did on wasm page `page` to the plugin that opened it.
+pub fn wasm_page_event(page: u64, event: PageEvent) {
+   wasm::pages::event(page, event);
+}
+
+/// Tells the plugin behind wasm profile tab `tab` that it opened on `user`.
+pub fn wasm_tab_opened(tab: u64, user: u64) {
+   wasm::tabs::opened(tab, user);
+}
+
+/// Sends a press to the wasm button or shortcut the platform holds as `id`.
+pub fn wasm_button_pressed(id: u64) {
+   wasm::imports::pressed(id);
+}
+
+/// Runs wasm action `action` on `message`, or its submenu row `child`.
+pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
+   wasm::actions::press(action, child, message);
 }
 
 /// Redraws the platform's settings pages.
@@ -346,7 +562,12 @@ pub fn toast(message: &str) {
 /// Every plugin found at start, enabled or not.
 #[must_use]
 pub fn plugins() -> Vec<PluginInfo> {
-   engine().map_or_default(|engine| engine.plugins())
+   let mut plugins = engine().map_or_default(|engine| engine.plugins());
+   if let Some(host) = wasm::host() {
+      plugins.extend(host.plugins());
+      plugins.sort_by(|left, right| left.name.cmp(&right.name));
+   }
+   plugins
 }
 
 /// Whether the staff unlock is on.
@@ -406,6 +627,11 @@ pub fn evaluate_capture(code: &str) -> Result<String, String> {
 
 /// Turns a plugin on or off and remembers the choice across restarts.
 pub fn set_enabled(name: &str, enabled: bool) {
+   if let Some(host) = wasm_owner(name) {
+      host.set_enabled(name, enabled);
+      save_choices();
+      return;
+   }
    if let Some(mut engine) = engine() {
       engine.set_enabled(name, enabled);
    }
@@ -413,6 +639,11 @@ pub fn set_enabled(name: &str, enabled: bool) {
 
 /// Sets one of a plugin's settings and remembers it across restarts.
 pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
+   if let Some(host) = wasm_owner(plugin) {
+      host.set_setting(plugin, key, value);
+      save_choices();
+      return;
+   }
    if let Some(engine) = engine() {
       engine.set_setting(plugin, key, value);
    }
@@ -420,8 +651,18 @@ pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
 
 /// Runs a button setting's `onPress`.
 pub fn press(plugin: &str, key: &str) {
+   if let Some(host) = wasm_owner(plugin) {
+      host.press(plugin, key);
+      return;
+   }
    if let Some(engine) = engine() {
       engine.press(plugin, key);
+   }
+}
+
+fn save_choices() {
+   if let Some(engine) = engine() {
+      engine.save_choices();
    }
 }
 
@@ -444,12 +685,8 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
       installer::Link::File { url, name } => (url, name),
       installer::Link::Gist { id, anchor } => installer::gist(url, &id, anchor.as_deref())?,
    };
-   let source = String::from_utf8(fetch::get(&download)?).map_err(|_| {
-      Error::NotUtf8 {
-         url: download.clone(),
-      }
-   })?;
-   add(name, source)
+   let bytes = fetch::get(&download)?;
+   add(name, bytes, &download)
 }
 
 /// Installs a bundle the user picked from the device, named by its file name.
@@ -464,25 +701,57 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, 
          other => other,
       }
    })?;
-   let source = String::from_utf8(bytes).map_err(|_| {
-      Error::NotUtf8 {
-         url: file.to_owned(),
-      }
-   })?;
-   add(name, source)
+   add(name, bytes, file)
 }
 
-fn add(name: String, source: String) -> Result<installer::Installed, Error> {
+/// Saves `bytes` from `origin` as plugin `name`, a wasm component by its magic
+/// bytes or else JS source.
+fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installed, Error> {
+   let previous = plugins().into_iter().find(|plugin| plugin.name == name);
+   if bytes.starts_with(WASM_MAGIC) {
+      {
+         let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
+         save_wasm(&name, bytes)?;
+         return Ok(installer::Installed { name, replaced });
+      }
+   }
+   let source = String::from_utf8(bytes).map_err(|_| {
+      Error::NotUtf8 {
+         url: origin.to_owned(),
+      }
+   })?;
    installer::check(&name, &source)?;
-   let previous = engine().and_then(|engine| {
-      engine
-         .plugins()
-         .into_iter()
-         .find(|plugin| plugin.name == name)
-   });
-   let replaced = installer::Replaced::of(previous.as_ref(), &source);
+   let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
    save_source(&name, source)?;
    Ok(installer::Installed { name, replaced })
+}
+
+/// Loads a wasm component as plugin `name` and writes it to
+/// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
+pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+   let state = STATE.get().ok_or(Error::NotStarted)?;
+   let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
+   let dir = state.plugins_dir();
+   let file = dir.join(format!("{name}.wasm"));
+   let pending = dir.join(format!(".{name}.pending"));
+   std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
+   atomic_file::replace(&pending, &bytes).map_err(io_error(&pending))?;
+   let choices = wasm::choices(&state.choices_path(), name);
+   // Unloading the JS copy forgets every hook registered under its name, so
+   // it goes before the component's `init` registers its own.
+   if let Some(mut engine) = engine() {
+      engine.hand_over(name);
+   }
+   if let Err(err) = host.load(name, bytes, choices) {
+      let _ = std::fs::remove_file(&pending);
+      return Err(Error::Wasm(err));
+   }
+   std::fs::rename(&pending, &file).map_err(io_error(&file))?;
+   let js = dir.join(format!("{name}.js"));
+   if js.exists() {
+      std::fs::remove_file(&js).map_err(io_error(&js))?;
+   }
+   update::discard_staged(&state.home, name)
 }
 
 /// Loads `source` as the plugin's code, bundled or not, and writes it to
@@ -525,6 +794,15 @@ pub fn bundled_source(name: &str) -> Option<String> {
    engine()?.bundled(name)
 }
 
+/// The bundled copy of plugin `name`, JS or a component.
+#[must_use]
+pub fn bundled(name: &str) -> Option<Code> {
+   if let Some(bytes) = wasm::host().and_then(|host| host.bundled(name)) {
+      return Some(Code::Wasm(bytes.to_vec()));
+   }
+   bundled_source(name).map(Code::Js)
+}
+
 /// What an uninstall left in the plugin's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Uninstalled {
@@ -538,6 +816,18 @@ pub enum Uninstalled {
 /// back the bundled plugin it replaced.
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
+   if let Some(host) = wasm_owner(name) {
+      let file = state.plugins_dir().join(format!("{name}.wasm"));
+      std::fs::remove_file(&file).map_err(io_error(&file))?;
+      host.unload(name);
+      update::discard_staged(&state.home, name)?;
+      let Some(bundled) = host.bundled(name) else {
+         return Ok(Uninstalled::Removed);
+      };
+      let choices = wasm::choices(&state.choices_path(), name);
+      host.load(name, bundled.to_vec(), choices).map_err(Error::Wasm)?;
+      return Ok(Uninstalled::RestoredBundled);
+   }
    let file = state.plugins_dir().join(format!("{name}.js"));
    std::fs::remove_file(&file).map_err(io_error(&file))?;
    update::discard_staged(&state.home, name)?;
@@ -546,6 +836,10 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
 
 /// Evaluates an enabled plugin again with its hooks cleared.
 pub fn reload(name: &str) {
+   if let Some(host) = wasm_owner(name) {
+      host.reload(name);
+      return;
+   }
    if let Some(mut engine) = engine() {
       engine.reload(name);
    }
@@ -629,7 +923,24 @@ pub fn start_hooked(
 
    let first_run = !state.choices_path().exists();
    platform.before_plugins(&state.home);
-   let plugins = js::load_plugins(state, bundled)?;
+   let (mut js, mut components) = (Vec::new(), BTreeMap::new());
+   for Plugin { name, code } in bundled {
+      match code {
+         Code::Js(source) => js.push((name, source)),
+         Code::Wasm(bytes) => {
+            components.insert(name, bytes);
+         },
+      }
+   }
+   js.retain(|(name, _)| !components.contains_key(name));
+   #[allow(unused_mut, reason = "iOS has no wasm plugins to add")]
+   let mut plugins = js::load_plugins(state, js)?;
+   match wasm::start(&state.home) {
+      Ok(host) => {
+         plugins.extend(host.load_installed(&state.plugins_dir(), &state.choices_path(), components));
+      },
+      Err(err) => log::error!("wasm plugins are off: {err}"),
+   }
    platform.started(first_run, &plugins);
    Ok(Started {
       target: state.image.path.clone(),

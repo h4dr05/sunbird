@@ -32,7 +32,10 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::server_tooltip;
 
 use crate::{
-   accessories::invalidate_discord_windows,
+   accessories::{
+      RenderedAccessory,
+      invalidate_discord_windows,
+   },
    cache::{
       BoundedCache,
       batch,
@@ -135,6 +138,28 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.render,
          found.guild
       );
+   }
+}
+
+/// Whether a JS or wasm plugin adds rows.
+fn active() -> bool {
+   ACTIVE.load(Ordering::Acquire) > 0
+      || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ServerTooltip)
+}
+
+/// Asks the plugins again for `guild`, or for every server.
+pub fn redecorate(guild: Option<u64>) {
+   if active() {
+      let _ = worker();
+   }
+   match guild {
+      Some(guild) => {
+         if let Ok(mut cache) = CACHE.write() {
+            cache.remove(guild);
+         }
+         invalidate_discord_windows();
+      },
+      None => clear_cache(),
    }
 }
 
@@ -277,15 +302,20 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
 fn render_requests(rx: &mpsc::Receiver<u64>) {
    while let Ok(guild) = rx.recv() {
       for guild in batch(guild, rx) {
-         if ACTIVE.load(Ordering::Acquire) == 0 {
+         if !active() {
             break;
          }
          let generation = generation();
          let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
             continue;
          };
-         let rows = phoenix_runtime::engine()
+         let mut rows = phoenix_runtime::engine()
             .map_or_default(|engine| crate::js::ui::render_server_tooltip(&engine, guild));
+         rows.extend(
+            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
+               .into_iter()
+               .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect()),
+         );
          store(guild, rows, generation, Some(seen));
       }
    }
@@ -335,7 +365,7 @@ extern "C" fn render(
    let original = *ORIGINAL.wait();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, this, window, cx) };
-   if ACTIVE.load(Ordering::Acquire) == 0 || this.is_null() {
+   if !active() || this.is_null() {
       return returned;
    }
    // SAFETY: the tooltip's `self` keeps the server's id at the decoded field.

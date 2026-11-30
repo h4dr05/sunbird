@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use phoenix_runtime::PageEvent;
 use phoenix_ui_mobile::{
    Prop,
    inspect::WireJson,
@@ -179,7 +180,7 @@ impl Patches {
          }
          return true;
       }
-      if self.pickers > 0
+      if self.takes_emoji()
          && event == Prop::PRESS.key()
          && let Some(id) = self
             .mirror
@@ -196,7 +197,7 @@ impl Patches {
          });
          return true;
       }
-      if self.sticker_picks > 0
+      if self.takes_stickers()
          && event == Prop::PRESS.key()
          && let Some(id) = self
             .mirror
@@ -305,6 +306,10 @@ impl Patches {
          Handler::Choice { menu, index } => queue(Job::CloseMenu { menu, index }),
          Handler::PageBack(page) => queue(Job::ClosePage(page)),
          Handler::PageButton { page, index } => queue(Job::PagePress { page, index }),
+         Handler::Tree { page, key, toggle } => {
+            let event = toggle.map_or(PageEvent::Pressed(key), |on| PageEvent::Toggled(key, on));
+            queue(Job::TreeEvent { page, event });
+         },
          Handler::BannerPress(id) => queue(Job::BannerPressed(id)),
          Handler::BannerDismiss(id) => queue(Job::DismissBanner(id)),
          Handler::Mounted {
@@ -314,6 +319,7 @@ impl Patches {
          } => queue(Job::MountCallback { mount, callback }),
          Handler::Mounted { press: None, .. }
          | Handler::Input { .. }
+         | Handler::TreeInput { .. }
          | Handler::Page { .. }
          | Handler::Hold { .. } => {},
          Handler::Pick(name) => {
@@ -329,6 +335,17 @@ impl Patches {
    fn page_event(&mut self, node: i32, handler: &Handler, event: Key, payload: &Value) {
       let slot = self.slots.iter().find(|slot| slot.all.contains(&node));
       match *handler {
+         Handler::TreeInput { page, key } if event == Prop::CHANGE_TEXT.key() => {
+            let text = payload
+               .field(Prop::TEXT.key())
+               .and_then(Value::as_str)
+               .or_else(|| payload.as_str())
+               .unwrap_or_default();
+            queue(Job::TreeEvent {
+               page,
+               event: PageEvent::Typed(key, text.to_owned()),
+            });
+         },
          Handler::Input {
             contribution,
             index,
@@ -401,7 +418,10 @@ impl Patches {
    /// The composer input when `event` on `node` sends a message and a plugin
    /// wants to see it first.
    fn sending(&self, node: i32, event: Key) -> Option<i32> {
-      if self.commands.is_empty() && self.interceptors == 0 {
+      if self.commands.is_empty()
+         && self.interceptors == 0
+         && !phoenix_runtime::wasm_intercepts_sends()
+      {
          return None;
       }
       let (input, _) = self.mirror.composer()?;

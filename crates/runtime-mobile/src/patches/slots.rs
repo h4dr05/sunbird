@@ -206,14 +206,29 @@ impl Patches {
       out: &mut Vec<Op>,
       all: &mut Vec<i32>,
    ) -> i32 {
+      self.emit_seen(draft, inherited, out, all, &mut Vec::new())
+   }
+
+   /// [`Self::emit`], noting the id each template node (by `src`) got.
+   pub fn emit_seen(
+      &mut self,
+      draft: Draft,
+      inherited: Option<&Handler>,
+      out: &mut Vec<Op>,
+      all: &mut Vec<i32>,
+      seen: &mut Vec<(u32, i32)>,
+   ) -> i32 {
       let handler = draft.press.or_else(|| inherited.cloned());
       let ids = draft
          .kids
          .into_iter()
-         .map(|kid| self.emit(kid, handler.as_ref(), out, all))
+         .map(|kid| self.emit_seen(kid, handler.as_ref(), out, all, seen))
          .collect::<Vec<_>>();
       let id = self.next_id;
       self.next_id += 1;
+      if let Some(src) = draft.src {
+         seen.push((src, id));
+      }
       if let Some(handler) = handler {
          self.handlers.insert(id, handler);
       }

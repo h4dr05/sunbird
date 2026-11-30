@@ -11,14 +11,24 @@ use std::{
       c_int,
       c_void,
    },
+   hint,
+   mem,
+   panic::{
+      self,
+      AssertUnwindSafe,
+   },
    ptr,
    sync::{
+      Mutex,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicPtr,
          Ordering,
       },
+      mpsc,
    },
+   thread,
 };
 
 use jni_sys::{
@@ -446,9 +456,75 @@ unsafe fn dynamic_symbol(info: &libc::dl_phdr_info, name: &[u8]) -> Option<usize
    None
 }
 
+/// Runs `work` where JNI can run: inline on a thread's own stack, otherwise on
+/// the `phoenix-jni` thread. ART kills the process, past every signal
+/// handler, when Java is entered from a stack it doesn't know, such as the
+/// fiber stack wasmtime runs host imports on. None when `work` panicked.
+pub fn on_thread_stack<R: Send>(work: impl FnOnce() -> R + Send) -> Option<R> {
+   type Job = Box<dyn FnOnce() + Send>;
+   static JOBS: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+
+   if on_own_stack() {
+      return Some(work());
+   }
+   let (done, result) = mpsc::sync_channel(1);
+   let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+      let _ = done.send(work());
+   });
+   // SAFETY: `recv` below returns only after the job ran or was dropped, so
+   // nothing it borrows is used after this call returns.
+   let job = unsafe { mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) };
+   let jobs = JOBS.get_or_init(|| {
+      let (sender, receiver) = mpsc::channel::<Job>();
+      let _ = thread::Builder::new()
+         .name("phoenix-jni".to_owned())
+         .spawn(move || {
+            for job in receiver {
+               let _ = panic::catch_unwind(AssertUnwindSafe(job));
+            }
+         });
+      Mutex::new(sender)
+   });
+   jobs
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .send(job)
+      .ok()?;
+   result.recv().ok()
+}
+
+/// Whether the stack pointer is inside this thread's own stack.
+fn on_own_stack() -> bool {
+   thread_local! {
+      static BOUNDS: Option<(usize, usize)> = bounds();
+   }
+   fn bounds() -> Option<(usize, usize)> {
+      // SAFETY: `attr` is written by `pthread_getattr_np` before it's read,
+      // and destroyed once.
+      unsafe {
+         let mut attr = mem::zeroed::<libc::pthread_attr_t>();
+         if libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) != 0 {
+            return None;
+         }
+         let (mut base, mut size) = (ptr::null_mut(), 0);
+         let found = libc::pthread_attr_getstack(&raw const attr, &raw mut base, &raw mut size);
+         libc::pthread_attr_destroy(&raw mut attr);
+         (found == 0).then(|| (base as usize, base as usize + size))
+      }
+   }
+   let marker = 0u8;
+   let here = hint::black_box(&raw const marker) as usize;
+   BOUNDS.with(|bounds| bounds.is_none_or(|(low, high)| (low..high).contains(&here)))
+}
+
 /// The current thread's `JNIEnv`, attaching the thread if needed. Attached
-/// threads stay attached.
+/// threads stay attached. None on a stack ART doesn't know, see
+/// [`on_thread_stack`].
 pub fn env() -> Option<*mut JNIEnv> {
+   if !on_own_stack() {
+      log::error!("jni: called off the thread's stack, wrap the call in on_thread_stack");
+      return None;
+   }
    let vm = vm();
    if vm.is_null() {
       return None;
