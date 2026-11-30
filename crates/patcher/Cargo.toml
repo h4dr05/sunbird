@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+base64       = { workspace = true }
 crc32fast    = { workspace = true }
 flate2       = { default-features = false, features = [ "zlib-rs" ], version = "1" }
 flub         = { workspace = true }

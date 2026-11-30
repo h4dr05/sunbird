@@ -35,10 +35,15 @@ use std::{
    str::FromStr,
 };
 
+use base64::{
+   Engine,
+   prelude::BASE64_STANDARD,
+};
 pub use dex::FontResolver;
 use flate2::read::GzDecoder;
 use phoenix_sigs::{
    PLUGIN_BUNDLE,
+   WASM_SUFFIX,
    file::{
       FileError,
       Machine,
@@ -184,7 +189,33 @@ impl Library {
 /// plugins to bundle, by name.
 pub struct Runtime {
    pub libraries: Vec<Library>,
-   pub plugins:   BTreeMap<String, String>,
+   pub plugins:   BTreeMap<String, Bundled>,
+}
+
+/// A plugin to bundle.
+pub enum Bundled {
+   Js(String),
+   /// A component built by `plugin-pack`.
+   Wasm(Vec<u8>),
+}
+
+/// The [`PLUGIN_BUNDLE`] JSON for `plugins`.
+fn bundle(plugins: &BTreeMap<String, Bundled>) -> Result<Vec<u8>, Error> {
+   let entries = plugins
+      .iter()
+      .map(|(name, plugin)| {
+         match plugin {
+            Bundled::Js(source) => (Cow::Borrowed(name.as_str()), Cow::Borrowed(source.as_str())),
+            Bundled::Wasm(bytes) => {
+               (
+                  Cow::Owned(format!("{name}{WASM_SUFFIX}")),
+                  Cow::Owned(BASE64_STANDARD.encode(bytes)),
+               )
+            },
+         }
+      })
+      .collect::<BTreeMap<_, _>>();
+   serde_json::to_vec(&entries).map_err(|source| Error::Input(format!("plugin bundle: {source}")))
 }
 
 pub struct Frida {
@@ -301,12 +332,10 @@ impl Payload {
             host::rename_needed(&library.name, &mut library.bytes, frida::GADGET)?;
          }
       }
-      let bundle = serde_json::to_vec(&plugins)
-         .map_err(|source| Error::Input(format!("plugin bundle: {source}")))?;
       Ok(Prepared {
          needed: Some(LOADER),
          libraries,
-         bundle: Some(bundle),
+         bundle: Some(bundle(&plugins)?),
          plugins: Some(plugins.into_keys().collect()),
          frida,
       })

@@ -1,6 +1,7 @@
 //! `patcher --out <dir> [--loader <libphoenix.so> [--lib
-//! [<name>=]<extra.so>]... [--plugin <name.js>]...] [--frida <gadget.so[.gz]>
-//! --frida-bootstrap <bootstrap.js> [--frida-script <x.js>]...] <split.apk>...`
+//! [<name>=]<extra.so>]... [--plugin <name.js|name.wasm>]...] [--frida
+//! <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> [--frida-script
+//! <x.js>]...] <split.apk>...`
 //!
 //! Writes the signed splits to `<dir>`, for `adb install-multiple <dir>/*.apk`.
 //! With `--merge`, `--out` names one APK merged from the splits instead, which
@@ -41,6 +42,7 @@ use misstep::{
 };
 use patcher::{
    Apk,
+   Bundled,
    Frida,
    LOADER,
    Library,
@@ -51,10 +53,10 @@ use patcher::{
 
 const USAGE: &str = "usage: patcher --out <dir or file.apk> [--merge [--package <name>] [--label \
                      <name>]] [--loader <libphoenix.so> [--lib [<name>=]<extra.so>]... [--plugin \
-                     <name.js>]...] [--frida <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> \
-                     [--frida-script <x.js>]...] <split.apk>...\n       patcher --swap --loader \
-                     <libphoenix.so> --out <file.apk> <patched.apk>\n       patcher --check-host \
-                     <base.apk>";
+                     <name.js|name.wasm>]...] [--frida <gadget.so[.gz]> --frida-bootstrap \
+                     <bootstrap.js> [--frida-script <x.js>]...] <split.apk>...\n       patcher \
+                     --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>\n       \
+                     patcher --check-host <base.apk>";
 
 #[derive(Default)]
 struct Args {
@@ -135,7 +137,12 @@ impl Args {
                   .file_stem()
                   .and_then(|stem| stem.to_str())
                   .context("plugin path has no UTF-8 file name")?;
-               plugins.insert(name.to_owned(), read_text(path)?);
+               let plugin = if path.extension().is_some_and(|ext| ext == "wasm") {
+                  Bundled::Wasm(read(path)?)
+               } else {
+                  Bundled::Js(read_text(path)?)
+               };
+               plugins.insert(name.to_owned(), plugin);
             }
             Ok(Runtime { libraries, plugins })
          })

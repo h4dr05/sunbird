@@ -33,7 +33,7 @@ def main [--fast, ...apks: path] {
    let plugins = $root | path join target phoenix-plugins
    rm -rf $plugins
    ^node web/tools/bundle-plugins.ts --out $plugins
-   let bundled = glob $"($plugins)/*.js" | each {|plugin| [--plugin $plugin] } | flatten
+   let bundled = glob $"($plugins)/*.{js,wasm}" | each {|plugin| [--plugin $plugin] } | flatten
    ^($root | path join target release patcher) --out $out --loader ($built | path join libphoenix.so) --lib $probe ...$bundled ...$apks
 
    ^adb install-multiple -r --abi $abi.android ...(glob $"($out)/*.apk")

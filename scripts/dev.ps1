@@ -157,17 +157,19 @@ if ($Tree) {
 
 # Sub-second plugin hot-reload via Remote Debug Shell
 if ($HotReload) {
+   $rust = Test-Path (Join-Path $RepoRoot "plugins\$HotReload\Cargo.toml")
    $entry = Join-Path $RepoRoot "plugins\$HotReload\src\index.ts"
-   if (-not (Test-Path $entry)) { throw "Plugin entry not found: $entry" }
+   if (-not $rust -and -not (Test-Path $entry)) { throw "Plugin entry not found: $entry" }
    $env:ESBUILD = Find-Esbuild
    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "phoenix-hot"
-   $tmp = Join-Path $tmpDir "$HotReload.js"
+   $tmp = Join-Path $tmpDir $(if ($rust) { "$HotReload.wasm" } else { "$HotReload.js" })
    try {
       & node (Join-Path $RepoRoot "web\tools\bundle-plugins.ts") --out $tmpDir $HotReload
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      $body = [System.IO.File]::ReadAllText($tmp)
+      $body = [System.IO.File]::ReadAllBytes($tmp)
+      $type = if ($rust) { "application/wasm" } else { "text/javascript; charset=utf-8" }
       Forward-DebugShell
-      $resp = Invoke-RestMethod -Uri "http://127.0.0.1:4242/plugins/$HotReload" -Method Put -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType "text/javascript; charset=utf-8" -Headers (Get-DebugHeaders)
+      $resp = Invoke-RestMethod -Uri "http://127.0.0.1:4242/plugins/$HotReload" -Method Put -Body $body -ContentType $type -Headers (Get-DebugHeaders)
       Write-Host "Hot-reloaded $HotReload`: $($resp | ConvertTo-Json -Compress)"
    } finally {
       Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -211,7 +213,7 @@ if ($Desktop) {
       New-Item -ItemType Directory -Force $pluginDir | Out-Null
       (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
          Where-Object { $_.name -ne "example" } |
-         ForEach-Object { Copy-Item (Join-Path $RepoRoot "web\plugins\$($_.name).js") $pluginDir -Force }
+         ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
          Get-Process Discord -ErrorAction SilentlyContinue |
@@ -282,7 +284,7 @@ try {
    $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so" }
    $plugins = (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
       Where-Object { $_.name -ne "example" } |
-      ForEach-Object { "--plugin"; Join-Path $RepoRoot "web\plugins\$($_.name).js" }
+      ForEach-Object { Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' } | ForEach-Object { "--plugin"; $_.Path } }
 
    $splits = @(
       (Join-Path $SplitDir "base.apk"),

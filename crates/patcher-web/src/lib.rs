@@ -15,6 +15,7 @@ use js_sys::{
    Uint8Array,
 };
 use patcher::{
+   Bundled,
    Error,
    Frida,
    Library,
@@ -41,7 +42,7 @@ use web_sys::{
 pub struct Build {
    apks:      Vec<Vec<u8>>,
    libraries: Vec<Library>,
-   plugins:   BTreeMap<String, String>,
+   plugins:   BTreeMap<String, Bundled>,
    scripts:   Vec<(String, String)>,
    frida:     Option<Frida>,
    prepared:  Option<Prepared>,
@@ -71,7 +72,13 @@ impl Build {
 
    #[wasm_bindgen(js_name = addPlugin)]
    pub fn add_plugin(&mut self, name: String, source: String) {
-      self.plugins.insert(name, source);
+      self.plugins.insert(name, Bundled::Js(source));
+   }
+
+   /// A wasm component plugin, `plugins/<name>.wasm` on the site.
+   #[wasm_bindgen(js_name = addWasmPlugin)]
+   pub fn add_wasm_plugin(&mut self, name: String, bytes: Vec<u8>) {
+      self.plugins.insert(name, Bundled::Wasm(bytes));
    }
 
    #[wasm_bindgen(js_name = addFridaScript)]

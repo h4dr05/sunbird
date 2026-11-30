@@ -83,7 +83,7 @@ jobs:
           node-version: 24
       # The plugins stay TypeScript in plugins/*/src; assets.sunbird.tools serves them bundled.
       - run: npm install --no-save --no-package-lock esbuild@0.25.12 # zizmor: ignore[adhoc-packages]
-      - run: node web/tools/bundle-plugins.ts
+      - run: nix develop --command node web/tools/bundle-plugins.ts
         env:
           ESBUILD: node_modules/.bin/esbuild
       - run: |
