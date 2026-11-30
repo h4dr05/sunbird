@@ -8,6 +8,8 @@
 //! loader lock. Plugins come from the bundle stored beside this library (when
 //! present) plus `$PHOENIX_HOME/plugins`.
 
+#[cfg(target_os = "android")] mod faults;
+
 use std::{
    env,
    panic::{
@@ -562,6 +564,7 @@ fn logging() {
    // The default hook writes to stderr, which Android discards, so a worker
    // thread would die with no trace.
    std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+   faults::install();
 }
 
 #[cfg(not(any(target_os = "android", target_vendor = "apple")))]
