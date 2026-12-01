@@ -132,7 +132,7 @@ pub fn close(id: u64) {
    pages.remove(&phone);
    match tab {
       Some(shown) if pages.values().any(|other| other.tab.as_ref() == Some(&shown)) => {},
-      Some((tab, place)) => queue(Job::Evaluated(tab, place, Outcome::Page(Vec::new()))),
+      Some((tab, place)) => queue(Job::ClosedTab(tab, place, phone)),
       None => queue(Job::ClosePage(phone)),
    }
 }
@@ -145,6 +145,9 @@ pub fn closed(page: u32) -> bool {
    }
    let shown = pages().remove(&page);
    if let Some(shown) = shown {
+      if let Some((tab, place)) = shown.tab {
+         queue(Job::ClosedTab(tab, place, page));
+      }
       phoenix_runtime::wasm_page_event(shown.id, PageEvent::Dismissed);
    }
    true

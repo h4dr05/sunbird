@@ -76,6 +76,7 @@ pub enum Job {
    Refresh(Target),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
+   ClosedTab(ContributionId, Place, u32),
    Press(ContributionId, Place),
    Suggest,
    Pick {
@@ -315,6 +316,16 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluate(contribution, place) => evaluate(contribution, place),
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
+      },
+      Job::ClosedTab(tab, place, phone) => {
+         let mut state = patches();
+         let key = (tab, place);
+         // A replacement page may already have published a new tree for this profile.
+         if matches!(state.results.get(&key), Some(Outcome::Tree { page, .. }) if *page == phone) {
+            state.results.remove(&key);
+            return state.refresh(Target::TabPage);
+         }
+         Vec::new()
       },
       Job::Press(contribution, place) => press(contribution, &place),
       Job::Suggest => patches().suggested(),

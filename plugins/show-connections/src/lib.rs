@@ -1,16 +1,33 @@
-use std::cell::{
-   Cell,
-   RefCell,
+use std::{
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::VecDeque,
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   discord::get,
-   host::running_on,
+   discord::{
+      Interceptor,
+      Method,
+      Request,
+      Route,
+      observe,
+   },
+   entities::Body,
+   host::{
+      current_user,
+      running_on,
+   },
    http::open_url,
    json::{
       Kind,
       Value,
+   },
+   log::{
+      Level,
+      write,
    },
    types::{
       Place,
@@ -33,6 +50,7 @@ use sunbird::plugin::{
       toast,
    },
 };
+use sunbird_sdk::Api;
 
 struct Connection {
    service:  String,
@@ -43,6 +61,8 @@ struct Connection {
 
 impl Connection {
    fn read(row: &Value) -> Option<Self> {
+      // The profile endpoint returns public partial connections; visibility can be
+      // absent.
       if row
          .get("visibility")
          .is_some_and(|v| v.number() != Some(1.0))
@@ -105,14 +125,49 @@ enum Action {
 }
 
 struct Page {
+   user:     u64,
    tag:      u32,
+   root:     Node,
+   body:     Node,
    _mounted: Mounted,
    actions:  Vec<(u32, Action)>,
 }
 
+type Connections = Result<Vec<Connection>, &'static str>;
+const PROFILE_LIMIT: usize = 32;
+
+#[derive(Default)]
+struct Profiles {
+   viewer: Option<u64>,
+   watch:  Option<(u32, Interceptor)>,
+   cache:  VecDeque<(u64, Connections)>,
+   pages:  VecDeque<Page>,
+}
+
+impl Profiles {
+   fn sync_account(&mut self) {
+      let viewer = current_user();
+      if self.viewer == viewer && self.watch.is_some() {
+         return;
+      }
+      self.pages.clear();
+      self.cache.clear();
+      self.viewer = viewer;
+      // A response already in flight still carries the old registration's tag.
+      let id = tag();
+      self.watch = Some((
+         id,
+         observe(id, &Route {
+            method:   Some(Method::Get),
+            endpoint: Api::Profile.into(),
+         }),
+      ));
+   }
+}
+
 thread_local! {
    static TAB: RefCell<Option<ProfileTab>> = const { RefCell::new(None) };
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+   static PROFILES: RefCell<Profiles> = RefCell::new(Profiles::default());
    static NEXT: Cell<u32> = const { Cell::new(1) };
 }
 
@@ -172,47 +227,48 @@ fn button(
    Ok(())
 }
 
-async fn connections(user: u64) -> Option<Vec<Connection>> {
-   let res = get(format!("/users/{user}/profile")).await.ok()?;
-   if !(200..300).contains(&res.status) {
-      return None;
+fn connections(status: u16, body: &Body) -> Connections {
+   if !(200..300).contains(&status) {
+      return Err("Discord could not load this profile.");
    }
-   let accounts = Value::parse(&res.body)?.get("connected_accounts")?;
-   (accounts.kind() == Kind::Array).then(|| {
-      accounts
-         .items()
-         .iter()
-         .filter_map(Connection::read)
-         .collect()
-   })
+   let json = body
+      .json()
+      .ok_or("The profile response was not valid JSON.")?;
+   let accounts = json
+      .get("connected_accounts")
+      .filter(|accounts| accounts.kind() == Kind::Array)
+      .ok_or("The profile response did not contain a connections list.")?;
+   Ok(accounts
+      .items()
+      .iter()
+      .filter_map(Connection::read)
+      .collect())
 }
 
-async fn show(user: u64) -> Result<(), String> {
-   let id = tag();
-   let root = column(id)?;
-   let loading = column(0)?;
-   text(&loading, "Loading connections…", TextStyle::Muted)?;
-   root.insert(&loading, None);
-   PAGE.set(None);
-   let mounted = TAB
-      .with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)))
-      .ok_or("Connections tab unavailable")??;
-   PAGE.set(Some(Page {
-      tag:      id,
-      _mounted: mounted,
-      actions:  Vec::new(),
-   }));
-
-   let result = connections(user).await;
-   if !PAGE.with_borrow(|page| page.as_ref().is_some_and(|p| p.tag == id)) {
-      return Ok(());
-   }
-
+fn content(
+   viewer: Option<u64>,
+   data: Option<&Connections>,
+) -> Result<(Node, Vec<(u32, Action)>), String> {
    let body = column(0)?;
    let mut actions = Vec::new();
-   match result {
-      Some(rows) if rows.is_empty() => text(&body, "No public connections.", TextStyle::Muted)?,
-      Some(rows) => {
+   match data {
+      None if viewer.is_none() => {
+         text(
+            &body,
+            "Sign in to view public connections.",
+            TextStyle::Muted,
+         )?
+      },
+      None => {
+         text(
+            &body,
+            "Open this user's Discord profile to load public connections.",
+            TextStyle::Muted,
+         )?
+      },
+      Some(Err(reason)) => text(&body, reason, TextStyle::Muted)?,
+      Some(Ok(rows)) if rows.is_empty() => text(&body, "No public connections.", TextStyle::Muted)?,
+      Some(Ok(rows)) => {
          for row in rows {
             let title = if row.verified {
                format!("{} · Verified", row.provider())
@@ -229,25 +285,62 @@ async fn show(user: u64) -> Result<(), String> {
                };
                button(&body, &mut actions, label, Action::ProfileLink(url))?;
             }
-            button(&body, &mut actions, "Copy name", Action::CopyName(row.name))?;
+            button(
+               &body,
+               &mut actions,
+               "Copy name",
+               Action::CopyName(row.name.clone()),
+            )?;
          }
       },
-      None => {
-         text(
-            &body,
-            "Couldn't load public connections. Reopen to try again.",
-            TextStyle::Muted,
-         )?
-      },
    }
-   PAGE.with_borrow_mut(|page| {
-      if let Some(p) = page {
-         p.actions = actions;
+   Ok((body, actions))
+}
+
+impl Profiles {
+   fn show(&mut self, user: u64) -> Result<(), String> {
+      let data = self
+         .cache
+         .iter()
+         .find(|(id, _)| *id == user)
+         .map(|(_, rows)| rows);
+      let (body, actions) = content(self.viewer, data)?;
+      let id = tag();
+      let root = column(id)?;
+      root.insert(&body, None);
+      let mounted = TAB
+         .with_borrow(|tab| tab.as_ref().map(|tab| tab.show(user, &root)))
+         .ok_or("Connections tab unavailable")??;
+      self.pages.retain(|page| page.user != user);
+      if self.pages.len() == PROFILE_LIMIT {
+         self.pages.pop_front();
       }
-   });
-   root.remove(&loading);
-   root.insert(&body, None);
-   Ok(())
+      self.pages.push_back(Page {
+         user,
+         tag: id,
+         root,
+         body,
+         _mounted: mounted,
+         actions,
+      });
+      Ok(())
+   }
+
+   fn received(&mut self, user: u64, data: Connections) -> Result<(), String> {
+      self.cache.retain(|(id, _)| *id != user);
+      if self.cache.len() == PROFILE_LIMIT {
+         self.cache.pop_front();
+      }
+      self.cache.push_back((user, data));
+      if let Some(page) = self.pages.iter_mut().find(|page| page.user == user) {
+         let (body, actions) = content(self.viewer, self.cache.back().map(|(_, rows)| rows))?;
+         page.root.remove(&page.body);
+         page.root.insert(&body, None);
+         page.body = body;
+         page.actions = actions;
+      }
+      Ok(())
+   }
 }
 
 struct ShowConnections;
@@ -261,49 +354,58 @@ struct ShowConnections;
 impl Plugin for ShowConnections {
    async fn init() -> Result<(), String> {
       TAB.set(Some(add_profile_tab(0, "Connections", 0)?));
+      PROFILES.with_borrow_mut(Profiles::sync_account);
       Ok(())
    }
 
+   async fn discord_response(tag: u32, request: Request, status: u16, body: &Body) {
+      PROFILES.with_borrow_mut(|profiles| {
+         profiles.sync_account();
+         let Some(user) = request.user else { return };
+         if profiles.viewer.is_none() || !profiles.watch.as_ref().is_some_and(|(id, _)| *id == tag)
+         {
+            return;
+         }
+         let data = connections(status, body);
+         if let Err(reason) = &data {
+            write(Level::Warn, &format!("{reason} (HTTP {status})"));
+         }
+         if let Err(err) = profiles.received(user, data) {
+            write(Level::Warn, &format!("Could not update Connections: {err}"));
+         }
+      });
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
-      match event {
-         Event::Opened(user) => {
-            if show(user).await.is_err() {
-               toast("Couldn't show connections");
-            }
-         },
-         Event::Dismissed => {
-            PAGE.with_borrow_mut(|page| {
-               if page.as_ref().is_some_and(|p| p.tag == tag) {
-                  *page = None;
+      PROFILES.with_borrow_mut(|profiles| {
+         profiles.sync_account();
+         match event {
+            Event::Opened(user) => {
+               if let Err(err) = profiles.show(user) {
+                  write(Level::Warn, &format!("Could not show Connections: {err}"));
+                  toast("Couldn't show connections.");
                }
-            })
-         },
-         Event::Press => {
-            PAGE.with_borrow(|page| {
-               let Some((_, action)) = page
-                  .as_ref()
-                  .and_then(|p| p.actions.iter().find(|(id, _)| *id == tag))
-               else {
-                  return;
-               };
-               match action {
-                  Action::CopyName(name) => {
-                     copy(name);
-                     toast("Account name copied");
-                  },
-                  Action::ProfileLink(url) if mobile() => {
-                     copy(url);
-                     toast("Profile link copied");
-                  },
-                  Action::ProfileLink(url) => {
+            },
+            Event::Dismissed => profiles.pages.retain(|page| page.tag != tag),
+            Event::Press => {
+               let action = profiles
+                  .pages
+                  .iter()
+                  .flat_map(|page| &page.actions)
+                  .find(|(id, _)| *id == tag);
+               match action.map(|(_, action)| action) {
+                  Some(Action::CopyName(name)) => copy(name),
+                  Some(Action::ProfileLink(url)) if mobile() => copy(url),
+                  Some(Action::ProfileLink(url)) => {
                      if open_url(url).is_err() {
                         toast("Couldn't open the profile.");
                      }
                   },
+                  None => {},
                }
-            })
-         },
-         _ => {},
-      }
+            },
+            _ => {},
+         }
+      });
    }
 }
