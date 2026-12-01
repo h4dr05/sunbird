@@ -317,16 +317,7 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
       },
-      Job::ClosedTab(tab, place, phone) => {
-         let mut state = patches();
-         let key = (tab, place);
-         // A replacement page may already have published a new tree for this profile.
-         if matches!(state.results.get(&key), Some(Outcome::Tree { page, .. }) if *page == phone) {
-            state.results.remove(&key);
-            return state.refresh(Target::TabPage);
-         }
-         Vec::new()
-      },
+      Job::ClosedTab(tab, place, phone) => patches().closed_tab(tab, place, phone),
       Job::Press(contribution, place) => press(contribution, &place),
       Job::Suggest => patches().suggested(),
       Job::Pick { input, name } => patches().pick(input, &name),

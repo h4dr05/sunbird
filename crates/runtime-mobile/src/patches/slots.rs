@@ -317,6 +317,16 @@ impl Patches {
       ops
    }
 
+   pub fn closed_tab(&mut self, tab: ContributionId, place: Place, phone: u32) -> Vec<Op> {
+      let key = (tab, place);
+      // A replacement page may already have published a new tree for this profile.
+      if matches!(self.results.get(&key), Some(Outcome::Tree { page, .. }) if *page == phone) {
+         self.results.remove(&key);
+         return self.refresh(Target::TabPage);
+      }
+      Vec::new()
+   }
+
    /// Records a plugin's answer and redraws the slots it was for.
    pub fn evaluated(
       &mut self,
