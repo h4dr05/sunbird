@@ -22,7 +22,6 @@ use crate::patches::{
    Slot,
    SlotKind,
    targets::Target,
-   tree,
    wasm,
    worker::{
       Job,
@@ -323,16 +322,6 @@ impl Patches {
       ops
    }
 
-   pub fn closed_tab(&mut self, tab: ContributionId, place: Place, phone: u32) -> Vec<Op> {
-      let key = (tab, place);
-      // A replacement page may already have published a new tree for this profile.
-      if matches!(self.results.get(&key), Some(Outcome::Tree { page, .. }) if *page == phone) {
-         self.results.remove(&key);
-         return self.refresh(Target::TabPage);
-      }
-      Vec::new()
-   }
-
    /// Records a plugin's answer and redraws the slots it was for.
    pub fn evaluated(
       &mut self,
@@ -340,11 +329,6 @@ impl Patches {
       place: Place,
       outcome: Outcome,
    ) -> Vec<Op> {
-      if let Outcome::Tree { page, .. } = &outcome
-         && !tree::is_open(*page)
-      {
-         return Vec::new();
-      }
       let key = (contribution, place);
       self.pending.remove(&key);
       let Some(target) = self
@@ -366,13 +350,17 @@ impl Patches {
       if !visible && !was.as_ref().is_some_and(shows) {
          return Vec::new();
       }
+      self.redraw_at(target, &place)
+   }
+
+   pub fn redraw_at(&mut self, target: Target, place: &Place) -> Vec<Op> {
       let mut out = Vec::new();
       let mut deletes = Vec::new();
       let mut touched = HashSet::new();
       for index in 0..self.slots.len() {
          let slot = &self.slots[index];
          if !matches!(slot.kind, SlotKind::Target(drawn) if drawn.drawn_by() == target)
-            || slot.place != place
+            || slot.place != *place
          {
             continue;
          }

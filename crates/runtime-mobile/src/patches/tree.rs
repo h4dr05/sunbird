@@ -2,8 +2,9 @@
 //! page, swapped in place when the tree changes.
 
 use std::{
-   collections::HashMap,
+   collections::BTreeMap,
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       MutexGuard,
@@ -59,25 +60,32 @@ const FIRST_PAGE: u32 = 1 << 31;
 /// The wasm host's page behind a phone page id.
 struct Shown {
    id:  u64,
-   /// The profile tab and profile a tab's page is drawn on.
-   tab: Option<(ContributionId, Place)>,
+   tab: Option<TabPage>,
 }
 
-static PAGES: LazyLock<Mutex<HashMap<u32, Shown>>> = LazyLock::new(Mutex::default);
+struct TabPage {
+   contribution: ContributionId,
+   place:        Place,
+   root:         Arc<PageNode>,
+}
 
-fn pages() -> MutexGuard<'static, HashMap<u32, Shown>> {
+static PAGES: LazyLock<Mutex<BTreeMap<u32, Shown>>> = LazyLock::new(Mutex::default);
+
+fn pages() -> MutexGuard<'static, BTreeMap<u32, Shown>> {
    PAGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn phone_page(id: u64) -> Option<(u32, Option<(ContributionId, Place)>)> {
-   pages()
-      .iter()
-      .find(|(_, shown)| shown.id == id)
-      .map(|(page, shown)| (*page, shown.tab.clone()))
-}
-
-pub fn is_open(phone: u32) -> bool {
-   pages().contains_key(&phone)
+/// The most recently opened live page owns the tab until it closes.
+pub(super) fn tab_tree(contribution: ContributionId, place: &Place) -> Option<Outcome> {
+   pages().iter().rev().find_map(|(&page, shown)| {
+      let tab = shown.tab.as_ref()?;
+      (tab.contribution == contribution && tab.place == *place).then(|| {
+         Outcome::Tree {
+            page,
+            root: Arc::clone(&tab.root),
+         }
+      })
+   })
 }
 
 fn next_page() -> u32 {
@@ -102,40 +110,41 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
    let place = Place::User(Some(user.to_string()));
    pages().insert(phone, Shown {
       id,
-      tab: Some((tab, place.clone())),
+      tab: Some(TabPage {
+         contribution: tab,
+         place:        place.clone(),
+         root:         Arc::new(page.root.clone()),
+      }),
    });
-   queue(Job::Evaluated(tab, place, Outcome::Tree {
-      page: phone,
-      root: page.root.clone(),
-   }));
+   queue(Job::TabChanged(place));
 }
 
 pub fn update(id: u64, page: &PageSpec) {
-   match phone_page(id) {
-      Some((phone, Some((tab, place)))) => {
-         queue(Job::Evaluated(tab, place, Outcome::Tree {
-            page: phone,
-            root: page.root.clone(),
-         }));
-      },
-      Some((phone, None)) => {
-         queue(Job::ReplaceTree {
-            id:   phone,
-            root: draft(phone, &page.root),
-         });
-      },
-      None => {},
+   let mut open = pages();
+   let Some((&phone, shown)) = open.iter_mut().find(|(_, shown)| shown.id == id) else {
+      return;
+   };
+   if let Some(tab) = &mut shown.tab {
+      tab.root = Arc::new(page.root.clone());
+      let place = tab.place.clone();
+      drop(open);
+      queue(Job::TabChanged(place));
+   } else {
+      drop(open);
+      queue(Job::ReplaceTree {
+         id:   phone,
+         root: draft(phone, &page.root),
+      });
    }
 }
 
 pub fn close(id: u64) {
-   let Some((phone, tab)) = phone_page(id) else {
-      return;
-   };
-   pages().remove(&phone);
-   match tab {
-      Some((tab, place)) => queue(Job::ClosedTab(tab, place, phone)),
-      None => queue(Job::ClosePage(phone)),
+   let removed = pages().extract_if(.., |_, shown| shown.id == id).next();
+   if let Some((phone, shown)) = removed {
+      match shown.tab {
+         Some(tab) => queue(Job::TabChanged(tab.place)),
+         None => queue(Job::ClosePage(phone)),
+      }
    }
 }
 
@@ -147,8 +156,8 @@ pub fn closed(page: u32) -> bool {
    }
    let shown = pages().remove(&page);
    if let Some(shown) = shown {
-      if let Some((tab, place)) = shown.tab {
-         queue(Job::ClosedTab(tab, place, page));
+      if let Some(tab) = shown.tab {
+         queue(Job::TabChanged(tab.place));
       }
       phoenix_runtime::wasm_page_event(shown.id, PageEvent::Dismissed);
    }
@@ -499,4 +508,59 @@ fn input(page: u32, key: u32, text: &str, placeholder: &str, multiline: bool) ->
       input.press = Some(Handler::TreeInput { page, key });
    }
    root
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn spec(key: u32) -> PageSpec {
+      PageSpec {
+         title: String::new(),
+         root:  PageNode {
+            key,
+            kind: PageKind::Divider,
+            children: Vec::new(),
+         },
+      }
+   }
+
+   #[test]
+   fn profile_tab_restores_the_surviving_pages_own_tree() {
+      let tab = ContributionId::next();
+      let place = Place::User(Some("7".to_owned()));
+      let current = || {
+         match tab_tree(tab, &place) {
+            Some(Outcome::Tree { page, root }) => Some((page, root.key)),
+            _ => None,
+         }
+      };
+
+      show_tab(tab, 7, 1, &spec(11));
+      let (first, _) = current().unwrap();
+      show_tab(tab, 7, 2, &spec(22));
+      let (second, _) = current().unwrap();
+      assert_ne!(first, second);
+      show_tab(tab, 8, 3, &spec(33));
+      let other_tab = ContributionId::next();
+      show_tab(other_tab, 7, 4, &spec(44));
+      update(1, &spec(12));
+      assert_eq!(current(), Some((second, 22)));
+
+      assert!(closed(second));
+      update(2, &spec(23));
+      assert_eq!(current(), Some((first, 12)));
+      close(1);
+      assert_eq!(current(), None);
+
+      show_tab(tab, 7, 5, &spec(55));
+      show_tab(tab, 7, 6, &spec(66));
+      close(5);
+      assert_eq!(current().unwrap().1, 66);
+      close(6);
+      update(5, &spec(56));
+      assert_eq!(current(), None);
+      close(3);
+      close(4);
+   }
 }

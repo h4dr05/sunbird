@@ -76,7 +76,7 @@ pub enum Job {
    Refresh(Target),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
-   ClosedTab(ContributionId, Place, u32),
+   TabChanged(Place),
    Press(ContributionId, Place),
    Suggest,
    Pick {
@@ -317,7 +317,7 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
       },
-      Job::ClosedTab(tab, place, phone) => patches().closed_tab(tab, place, phone),
+      Job::TabChanged(place) => patches().redraw_at(Target::Tab, &place),
       Job::Press(contribution, place) => press(contribution, &place),
       Job::Suggest => patches().suggested(),
       Job::Pick { input, name } => patches().pick(input, &name),

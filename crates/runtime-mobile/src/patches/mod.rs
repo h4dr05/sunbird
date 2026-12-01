@@ -40,6 +40,7 @@ use std::{
    },
    fmt,
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       MutexGuard,
@@ -172,7 +173,7 @@ pub enum Outcome {
    /// A wasm profile tab's page, drawn from its tree as phone page `page`.
    Tree {
       page: u32,
-      root: PageNode,
+      root: Arc<PageNode>,
    },
 }
 

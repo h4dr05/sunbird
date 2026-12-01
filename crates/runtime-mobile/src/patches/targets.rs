@@ -27,6 +27,7 @@ use crate::patches::{
    },
    menu::SheetBody,
    tabs,
+   tree,
 };
 
 const DANGER: i64 = 4_294_475_386;
@@ -579,7 +580,7 @@ impl Templates {
                      self.page_width.clone(),
                      self.palette(),
                      contribution,
-                     outcome(contribution),
+                     tree::tab_tree(contribution.id, place).or_else(|| outcome(contribution)),
                   )
                })
                .collect()
