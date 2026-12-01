@@ -39,6 +39,7 @@ members  = [
   "typing-indicator",
   "view-icons",
   "view-raw",
+  "voice-download",
 ]
 resolver = "3"
 
