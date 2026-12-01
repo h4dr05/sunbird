@@ -18,7 +18,10 @@ use sunbird::plugin::{
    entities::Body,
    host::{
       current_user,
+      defer,
+      now,
       running_on,
+      sleep,
    },
    http::open_url,
    json::{
@@ -128,7 +131,7 @@ struct Page {
    user:     u64,
    tag:      u32,
    root:     Node,
-   body:     Node,
+   body:     Option<Node>,
    _mounted: Mounted,
    actions:  Vec<(u32, Action)>,
 }
@@ -136,12 +139,21 @@ struct Page {
 type Connections = Result<Vec<Connection>, &'static str>;
 const PROFILE_LIMIT: usize = 32;
 
+const FRESH_MS: u32 = 30_000;
+
+struct Observation {
+   user: u64,
+   at:   u64,
+   data: Connections,
+}
+
 #[derive(Default)]
 struct Profiles {
-   viewer: Option<u64>,
-   watch:  Option<(u32, Interceptor)>,
-   cache:  VecDeque<(u64, Connections)>,
-   pages:  VecDeque<Page>,
+   viewer:   Option<u64>,
+   watch:    Option<(u32, Interceptor)>,
+   cache:    VecDeque<Observation>,
+   expiring: bool,
+   pages:    VecDeque<Page>,
 }
 
 impl Profiles {
@@ -302,8 +314,8 @@ impl Profiles {
       let data = self
          .cache
          .iter()
-         .find(|(id, _)| *id == user)
-         .map(|(_, rows)| rows);
+         .find(|entry| entry.user == user)
+         .map(|entry| &entry.data);
       let (body, actions) = content(self.viewer, data)?;
       let id = tag();
       let root = column(id)?;
@@ -319,27 +331,69 @@ impl Profiles {
          user,
          tag: id,
          root,
-         body,
+         body: Some(body),
          _mounted: mounted,
          actions,
       });
       Ok(())
    }
 
-   fn received(&mut self, user: u64, data: Connections) -> Result<(), String> {
-      self.cache.retain(|(id, _)| *id != user);
-      if self.cache.len() == PROFILE_LIMIT {
-         self.cache.pop_front();
+   fn redraw(&mut self, user: u64) {
+      let Some(page) = self.pages.iter_mut().find(|page| page.user == user) else {
+         return;
+      };
+      let data = self
+         .cache
+         .iter()
+         .find(|entry| entry.user == user)
+         .map(|entry| &entry.data);
+      page.actions.clear();
+      if let Some(old) = page.body.take() {
+         page.root.remove(&old);
       }
-      self.cache.push_back((user, data));
-      if let Some(page) = self.pages.iter_mut().find(|page| page.user == user) {
-         let (body, actions) = content(self.viewer, self.cache.back().map(|(_, rows)| rows))?;
-         page.root.remove(&page.body);
-         page.root.insert(&body, None);
-         page.body = body;
-         page.actions = actions;
+      match content(self.viewer, data) {
+         Ok((body, actions)) => {
+            page.root.insert(&body, None);
+            page.body = Some(body);
+            page.actions = actions;
+         },
+         Err(err) => write(Level::Warn, &format!("Could not update Connections: {err}")),
       }
-      Ok(())
+   }
+
+   fn expire(&mut self) -> Option<u32> {
+      let time = now();
+      loop {
+         let entry = self.cache.front()?;
+         if let Some(age) = time.checked_sub(entry.at)
+            && let Some(remaining) = u64::from(FRESH_MS).checked_sub(age)
+            && remaining > 0
+         {
+            return u32::try_from(remaining).ok();
+         }
+         if let Some(old) = self.cache.pop_front() {
+            self.redraw(old.user);
+         }
+      }
+   }
+
+   fn received(&mut self, user: u64, data: Connections) {
+      self.cache.retain(|entry| entry.user != user);
+      if self.cache.len() == PROFILE_LIMIT
+         && let Some(old) = self.cache.pop_front()
+      {
+         self.redraw(old.user);
+      }
+      self.cache.push_back(Observation {
+         user,
+         at: now(),
+         data,
+      });
+      self.redraw(user);
+      if !self.expiring {
+         self.expiring = true;
+         defer(0, 0);
+      }
    }
 }
 
@@ -358,6 +412,19 @@ impl Plugin for ShowConnections {
       Ok(())
    }
 
+   async fn deferred(_tag: u32, _id: u64) {
+      loop {
+         let remaining = PROFILES.with_borrow_mut(|profiles| {
+            profiles.sync_account();
+            let remaining = profiles.expire();
+            profiles.expiring = remaining.is_some();
+            remaining
+         });
+         let Some(ms) = remaining else { return };
+         sleep(ms).await;
+      }
+   }
+
    async fn discord_response(tag: u32, request: Request, status: u16, body: &Body) {
       PROFILES.with_borrow_mut(|profiles| {
          profiles.sync_account();
@@ -370,15 +437,15 @@ impl Plugin for ShowConnections {
          if let Err(reason) = &data {
             write(Level::Warn, &format!("{reason} (HTTP {status})"));
          }
-         if let Err(err) = profiles.received(user, data) {
-            write(Level::Warn, &format!("Could not update Connections: {err}"));
-         }
+         profiles.expire();
+         profiles.received(user, data);
       });
    }
 
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       PROFILES.with_borrow_mut(|profiles| {
          profiles.sync_account();
+         profiles.expire();
          match event {
             Event::Opened(user) => {
                if let Err(err) = profiles.show(user) {

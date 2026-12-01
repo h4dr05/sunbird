@@ -22,6 +22,8 @@ use crate::patches::{
    Slot,
    SlotKind,
    targets::Target,
+   tree,
+   wasm,
    worker::{
       Job,
       queue,
@@ -136,6 +138,10 @@ impl Patches {
          .filter(|contribution| contribution.target == target.drawn_by())
          .collect::<Vec<_>>();
       for contribution in &contributions {
+         // A wasm profile tab gets its open event from the user's tab selection.
+         if target == Target::TabPage && wasm::is_tab(contribution.id) {
+            continue;
+         }
          let key = (contribution.id, place.clone());
          if (target.evaluates() || contribution.conditional)
             && !self.results.contains_key(&key)
@@ -334,6 +340,11 @@ impl Patches {
       place: Place,
       outcome: Outcome,
    ) -> Vec<Op> {
+      if let Outcome::Tree { page, .. } = &outcome
+         && !tree::is_open(*page)
+      {
+         return Vec::new();
+      }
       let key = (contribution, place);
       self.pending.remove(&key);
       let Some(target) = self

@@ -190,6 +190,10 @@ pub fn tab_removed(tab: &WasmTab) {
    take_down(Owned::Tab(tab.id));
 }
 
+pub fn is_tab(contribution: ContributionId) -> bool {
+   matches!(owner(contribution), Some(Owned::Tab(_)))
+}
+
 /// Tells the wasm tab behind `contribution` it opened on `user`'s profile,
 /// returning whether a wasm tab owns `contribution`.
 pub fn tab_opened(contribution: ContributionId, user: &str) -> bool {

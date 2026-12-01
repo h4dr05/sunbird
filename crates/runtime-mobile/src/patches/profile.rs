@@ -35,6 +35,11 @@ use crate::{
          self,
          Target,
       },
+      wasm,
+      worker::{
+         Job,
+         queue,
+      },
    },
 };
 
@@ -133,6 +138,14 @@ impl Patches {
       let Some(&row) = self.mirror.kids(pager).first() else {
          return Vec::new();
       };
+      if wasm::is_tab(contribution)
+         && let Some(slot) = self
+            .slots
+            .iter()
+            .find(|slot| slot.anchor == pager && slot.kind == SlotKind::Target(Target::Tab))
+      {
+         queue(Job::Evaluate(contribution, slot.place.clone()));
+      }
       let page = self.mirror.kids(row).len() + at;
       let mut out = vec![page_op(pager, page)];
       if let Some(height) = self.page_heights.get(&(pager, contribution)) {

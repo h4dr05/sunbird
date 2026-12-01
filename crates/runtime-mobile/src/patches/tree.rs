@@ -76,6 +76,10 @@ fn phone_page(id: u64) -> Option<(u32, Option<(ContributionId, Place)>)> {
       .map(|(page, shown)| (*page, shown.tab.clone()))
 }
 
+pub fn is_open(phone: u32) -> bool {
+   pages().contains_key(&phone)
+}
+
 fn next_page() -> u32 {
    static NEXT: AtomicU32 = AtomicU32::new(FIRST_PAGE);
 
