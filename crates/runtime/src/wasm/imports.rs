@@ -14,6 +14,7 @@ use std::{
    sync::{
       Arc,
       Condvar,
+      LazyLock,
       Mutex,
       PoisonError,
       Weak,
@@ -25,6 +26,7 @@ use std::{
    },
    time::{
       Duration,
+      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
@@ -165,6 +167,11 @@ impl host::Host for Guest {
          .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
          })
+   }
+
+   fn monotonic_ms(&mut self) -> u64 {
+      static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+      u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
    }
 
    fn defer(&mut self, tag: u32, id: u64) {

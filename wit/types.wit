@@ -28,6 +28,8 @@ interface host {
    current-user: func() -> option<snowflake>;
    /// Milliseconds since the Unix epoch.
    now: func() -> u64;
+   /// Elapsed milliseconds from a process-local monotonic clock.
+   monotonic-ms: func() -> u64;
    /// At most an hour.
    sleep: async func(ms: u32);
    /// Calls the plugin's `lifecycle.deferred(tag, id)` once the current call

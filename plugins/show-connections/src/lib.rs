@@ -19,7 +19,7 @@ use sunbird::plugin::{
    host::{
       current_user,
       defer,
-      now,
+      monotonic_ms,
       running_on,
       sleep,
    },
@@ -144,7 +144,7 @@ const FRESH_MS: u32 = 30_000;
 struct Observation {
    sequence: u64,
    user:     u64,
-   at:       u64,
+   deadline: u64,
    data:     Connections,
 }
 
@@ -366,12 +366,8 @@ impl Profiles {
    }
 
    fn expire(&mut self) {
-      let time = now();
-      while let Some(index) = self.cache.iter().position(|entry| {
-         time
-            .checked_sub(entry.at)
-            .is_none_or(|age| age >= u64::from(FRESH_MS))
-      }) {
+      let time = monotonic_ms();
+      while let Some(index) = self.cache.iter().position(|entry| entry.deadline <= time) {
          if let Some(old) = self.cache.remove(index) {
             self.evicted_through = self.evicted_through.max(old.sequence);
             self.redraw(old.user);
@@ -397,10 +393,9 @@ impl Profiles {
    }
 
    fn schedule_expiry(&mut self) {
-      let Some(first) = self.cache.iter().map(|entry| entry.at).min() else {
+      let Some(deadline) = self.cache.iter().map(|entry| entry.deadline).min() else {
          return;
       };
-      let deadline = first.saturating_add(u64::from(FRESH_MS));
       if self.wake_at.is_none_or(|due| deadline < due) {
          self.wake_at = Some(deadline);
          defer(0, deadline);
@@ -427,9 +422,9 @@ impl Plugin for ShowConnections {
       if PROFILES.with_borrow(|profiles| profiles.wake_at != Some(deadline)) {
          return;
       }
-      let delay = u32::try_from(deadline.saturating_sub(now())).unwrap_or(FRESH_MS);
+      let delay = u32::try_from(deadline.saturating_sub(monotonic_ms())).unwrap_or(FRESH_MS);
       if delay > 0 {
-         sleep(delay.min(FRESH_MS)).await;
+         sleep(delay).await;
       }
       PROFILES.with_borrow_mut(|profiles| {
          if profiles.wake_at == Some(deadline) {
@@ -450,8 +445,9 @@ impl Plugin for ShowConnections {
             return;
          }
          profiles.expire();
-         let at = now();
+         let time = monotonic_ms();
          let Some(timing) = body.request_timing() else {
+            write(Level::Warn, "Could not update Connections: request timing unavailable.");
             return;
          };
          if timing.age_ms >= u64::from(FRESH_MS)
@@ -469,7 +465,7 @@ impl Plugin for ShowConnections {
          }
          profiles.received(Observation {
             sequence: timing.sequence,
-            at: at.saturating_sub(timing.age_ms),
+            deadline: time.saturating_add(u64::from(FRESH_MS) - timing.age_ms),
             user,
             data,
          });
