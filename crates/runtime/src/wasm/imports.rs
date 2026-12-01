@@ -1140,6 +1140,7 @@ fn body_of(bytes: &[u8], writable: bool) -> (Lease, Body) {
    let lease = Lease::new(&Doc::shared(parsed.unwrap_or(Json::Null)), writable);
    let body = Body {
       root: lease.root(),
+      start: None,
       text,
       json,
    };
@@ -1235,6 +1236,17 @@ pub fn intercept_response(
    status: i32,
    body: Vec<u8>,
 ) -> (i32, Vec<u8>) {
+   observed_response(matched, method, path, status, body, None)
+}
+
+pub(crate) fn observed_response(
+   matched: &[u64],
+   method: &str,
+   path: &str,
+   status: i32,
+   body: Vec<u8>,
+   start: Option<crate::discord::RequestStart>,
+) -> (i32, Vec<u8>) {
    let Some(method_enum) = method_of(method) else {
       return (status, body);
    };
@@ -1253,7 +1265,8 @@ pub fn intercept_response(
       };
       let request = endpoint::request(method_enum, path);
       let code = u16::try_from(status).unwrap_or(0);
-      let (lease, view) = body_of(&body, writes);
+      let (lease, mut view) = body_of(&body, writes);
+      view.start = start;
       let held = lease.clone();
       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
       session.run(Box::new(move |accessor, exports| {

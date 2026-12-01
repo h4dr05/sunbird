@@ -141,8 +141,17 @@ interface entities {
       json: func() -> value;
    }
 
+   record request-timing {
+      /// Increases in outgoing request order within this host process.
+      sequence: u64,
+      /// Elapsed time since the host began observing the request.
+      age-ms: u64,
+   }
+
    /// A request or response body.
    resource body {
+      /// Present for responses matched when the request started.
+      request-timing: func() -> option<request-timing>;
       /// The message the body is, or each message in a list, in search results' nested lists
       /// (each tab's, for `search/tabs`), or in pins' `items`.
       messages: func() -> list<message>;

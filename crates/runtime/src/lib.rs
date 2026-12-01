@@ -395,6 +395,18 @@ pub fn intercept_response(
    body: Vec<u8>,
    done: std::sync::mpsc::Sender<(i32, Vec<u8>)>,
 ) {
+   dispatch_response(None, matched, method, path, status, body, done);
+}
+
+fn dispatch_response(
+   start: Option<discord::RequestStart>,
+   matched: Vec<u64>,
+   method: String,
+   path: String,
+   status: i32,
+   body: Vec<u8>,
+   done: std::sync::mpsc::Sender<(i32, Vec<u8>)>,
+) {
    let (wasm, matched) = matched
       .into_iter()
       .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
@@ -407,8 +419,8 @@ pub fn intercept_response(
          let Ok((status, body)) = js_result.recv() else {
             return;
          };
-         let _ = done.send(wasm::imports::intercept_response(
-            &wasm, &method, &path, status, body,
+         let _ = done.send(wasm::imports::observed_response(
+            &wasm, &method, &path, status, body, start,
          ));
       });
       js_done

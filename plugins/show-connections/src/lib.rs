@@ -142,18 +142,20 @@ const PROFILE_LIMIT: usize = 32;
 const FRESH_MS: u32 = 30_000;
 
 struct Observation {
-   user: u64,
-   at:   u64,
-   data: Connections,
+   sequence: u64,
+   user:     u64,
+   at:       u64,
+   data:     Connections,
 }
 
 #[derive(Default)]
 struct Profiles {
-   viewer:   Option<u64>,
-   watch:    Option<(u32, Interceptor)>,
-   cache:    VecDeque<Observation>,
-   expiring: bool,
-   pages:    VecDeque<Page>,
+   viewer:          Option<u64>,
+   watch:           Option<(u32, Interceptor)>,
+   cache:           VecDeque<Observation>,
+   evicted_through: u64,
+   wake_at:         Option<u64>,
+   pages:           VecDeque<Page>,
 }
 
 impl Profiles {
@@ -164,6 +166,8 @@ impl Profiles {
       }
       self.pages.clear();
       self.cache.clear();
+      self.evicted_through = 0;
+      self.wake_at = None;
       self.viewer = viewer;
       // A response already in flight still carries the old registration's tag.
       let id = tag();
@@ -361,38 +365,45 @@ impl Profiles {
       }
    }
 
-   fn expire(&mut self) -> Option<u32> {
+   fn expire(&mut self) {
       let time = now();
-      loop {
-         let entry = self.cache.front()?;
-         if let Some(age) = time.checked_sub(entry.at)
-            && let Some(remaining) = u64::from(FRESH_MS).checked_sub(age)
-            && remaining > 0
-         {
-            return u32::try_from(remaining).ok();
-         }
-         if let Some(old) = self.cache.pop_front() {
+      while let Some(index) = self.cache.iter().position(|entry| {
+         time
+            .checked_sub(entry.at)
+            .is_none_or(|age| age >= u64::from(FRESH_MS))
+      }) {
+         if let Some(old) = self.cache.remove(index) {
+            self.evicted_through = self.evicted_through.max(old.sequence);
             self.redraw(old.user);
          }
       }
    }
 
-   fn received(&mut self, user: u64, data: Connections) {
+   fn received(&mut self, observation: Observation) {
+      let user = observation.user;
       self.cache.retain(|entry| entry.user != user);
-      if self.cache.len() == PROFILE_LIMIT
+      let index = self
+         .cache
+         .partition_point(|entry| entry.sequence < observation.sequence);
+      self.cache.insert(index, observation);
+      if self.cache.len() > PROFILE_LIMIT
          && let Some(old) = self.cache.pop_front()
       {
+         self.evicted_through = self.evicted_through.max(old.sequence);
          self.redraw(old.user);
       }
-      self.cache.push_back(Observation {
-         user,
-         at: now(),
-         data,
-      });
       self.redraw(user);
-      if !self.expiring {
-         self.expiring = true;
-         defer(0, 0);
+      self.schedule_expiry();
+   }
+
+   fn schedule_expiry(&mut self) {
+      let Some(first) = self.cache.iter().map(|entry| entry.at).min() else {
+         return;
+      };
+      let deadline = first.saturating_add(u64::from(FRESH_MS));
+      if self.wake_at.is_none_or(|due| deadline < due) {
+         self.wake_at = Some(deadline);
+         defer(0, deadline);
       }
    }
 }
@@ -412,17 +423,22 @@ impl Plugin for ShowConnections {
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
-      loop {
-         let remaining = PROFILES.with_borrow_mut(|profiles| {
-            profiles.sync_account();
-            let remaining = profiles.expire();
-            profiles.expiring = remaining.is_some();
-            remaining
-         });
-         let Some(ms) = remaining else { return };
-         sleep(ms).await;
+   async fn deferred(_tag: u32, deadline: u64) {
+      if PROFILES.with_borrow(|profiles| profiles.wake_at != Some(deadline)) {
+         return;
       }
+      let delay = u32::try_from(deadline.saturating_sub(now())).unwrap_or(FRESH_MS);
+      if delay > 0 {
+         sleep(delay.min(FRESH_MS)).await;
+      }
+      PROFILES.with_borrow_mut(|profiles| {
+         if profiles.wake_at == Some(deadline) {
+            profiles.wake_at = None;
+            profiles.sync_account();
+            profiles.expire();
+            profiles.schedule_expiry();
+         }
+      });
    }
 
    async fn discord_response(tag: u32, request: Request, status: u16, body: &Body) {
@@ -433,12 +449,30 @@ impl Plugin for ShowConnections {
          {
             return;
          }
+         profiles.expire();
+         let at = now();
+         let Some(timing) = body.request_timing() else {
+            return;
+         };
+         if timing.age_ms >= u64::from(FRESH_MS)
+            || timing.sequence <= profiles.evicted_through
+            || profiles
+               .cache
+               .iter()
+               .any(|entry| entry.user == user && entry.sequence >= timing.sequence)
+         {
+            return;
+         }
          let data = connections(status, body);
          if let Err(reason) = &data {
             write(Level::Warn, &format!("{reason} (HTTP {status})"));
          }
-         profiles.expire();
-         profiles.received(user, data);
+         profiles.received(Observation {
+            sequence: timing.sequence,
+            at: at.saturating_sub(timing.age_ms),
+            user,
+            data,
+         });
       });
    }
 

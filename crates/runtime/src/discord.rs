@@ -15,6 +15,7 @@ use std::{
       Mutex,
       PoisonError,
       atomic::{
+         AtomicU64,
          AtomicUsize,
          Ordering,
       },
@@ -186,6 +187,22 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+#[derive(Clone, Copy)]
+pub(crate) struct RequestStart {
+   pub sequence: u64,
+   pub at:       Instant,
+}
+
+impl RequestStart {
+   fn new() -> Self {
+      static NEXT: AtomicU64 = AtomicU64::new(1);
+      Self {
+         sequence: NEXT.fetch_add(1, Ordering::Relaxed),
+         at:       Instant::now(),
+      }
+   }
+}
+
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
    method:  String,
@@ -193,7 +210,7 @@ pub struct InFlight {
    hooks:   Vec<u64>,
    /// The platform's own change to the body, made before the hooks run.
    rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
-   at:      Instant,
+   start:   RequestStart,
    /// Its id in the debug shell's network log.
    logged:  Option<u64>,
 }
@@ -273,7 +290,7 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          path: path.to_owned(),
          hooks,
          rewrite: None,
-         at: Instant::now(),
+         start: RequestStart::new(),
          logged: None,
       }
    })
@@ -293,7 +310,7 @@ pub fn watch_rewritten(
       path:    path.to_owned(),
       hooks:   matching_response_hooks(method, path),
       rewrite: Some(rewrite),
-      at:      Instant::now(),
+      start:   RequestStart::new(),
       logged:  None,
    })
 }
@@ -323,7 +340,7 @@ pub fn watch_logged(
          path:    path.to_owned(),
          hooks:   Vec::new(),
          rewrite: None,
-         at:      Instant::now(),
+         start:   RequestStart::new(),
          logged:  None,
       }
    });
@@ -342,7 +359,7 @@ pub fn log_response_headers(in_flight: &InFlight, headers: &[(String, String)]) 
 pub fn track_response(id: u64, in_flight: InFlight) {
    let mut tracked = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
    if tracked.len() >= 64 {
-      tracked.retain(|_, entry| entry.at.elapsed() < Duration::from_secs(60));
+      tracked.retain(|_, entry| entry.start.at.elapsed() < Duration::from_secs(60));
    }
    tracked.insert(id, in_flight);
    IN_FLIGHT_COUNT.store(tracked.len(), Ordering::Relaxed);
@@ -369,7 +386,7 @@ pub fn take_response(id: u64) -> Option<InFlight> {
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
    if let Some(id) = in_flight.logged {
-      crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+      crate::traffic::finish(id, status, &body, in_flight.start.at.elapsed());
    }
    let body = match in_flight.rewrite {
       Some(rewrite) => rewrite(body),
@@ -380,7 +397,8 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
    }
    let original = body.clone();
    let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
-   crate::intercept_response(
+   crate::dispatch_response(
+      Some(in_flight.start),
       in_flight.hooks,
       in_flight.method.clone(),
       in_flight.path.clone(),

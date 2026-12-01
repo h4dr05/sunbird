@@ -888,6 +888,7 @@ impl entities::HostMessage for Guest {
 
 /// A request or response body, with its text for shapes the views miss.
 pub struct Body {
+   pub(crate) start: Option<crate::discord::RequestStart>,
    pub root: Entity,
    pub text: Option<String>,
    /// Whether `text` parsed as JSON.
@@ -895,6 +896,14 @@ pub struct Body {
 }
 
 impl entities::HostBody for Guest {
+   fn request_timing(&mut self, body: Resource<Body>) -> Option<entities::RequestTiming> {
+      let start = self.table.get(&body).ok()?.start?;
+      Some(entities::RequestTiming {
+         sequence: start.sequence,
+         age_ms:   u64::try_from(start.at.elapsed().as_millis()).unwrap_or(u64::MAX),
+      })
+   }
+
    fn messages(&mut self, body: Resource<Body>) -> Vec<Resource<Entity>> {
       let messages = self
          .table
