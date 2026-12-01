@@ -132,10 +132,8 @@ pub fn close(id: u64) {
    let Some((phone, tab)) = phone_page(id) else {
       return;
    };
-   let mut pages = pages();
-   pages.remove(&phone);
+   pages().remove(&phone);
    match tab {
-      Some(shown) if pages.values().any(|other| other.tab.as_ref() == Some(&shown)) => {},
       Some((tab, place)) => queue(Job::ClosedTab(tab, place, phone)),
       None => queue(Job::ClosePage(phone)),
    }
