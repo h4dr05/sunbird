@@ -28,6 +28,7 @@ members  = [
   "reverse-image-search",
   "reviewdb",
   "send-and-forget",
+  "show-connections",
   "show-timeout-duration",
   "silent-message-toggle",
   "silent-typing",

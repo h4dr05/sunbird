@@ -389,6 +389,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "show-connections"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "show-timeout-duration"
 version = "0.2.0"
 dependencies = [

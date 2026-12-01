@@ -83,6 +83,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`platform-indicators`](plugins/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`read-all`](plugins/read-all) | Adds a button under Home in the server list that marks every server as read (Desktop) |
 | [`reviewdb`](plugins/reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`show-connections`](plugins/show-connections) | Shows public linked accounts in a mobile profile tab or from a message's Connections action on desktop |
 | [`show-timeout-duration`](plugins/show-timeout-duration) | Shows remaining timeout duration beside usernames |
 | [`view-icons`](plugins/view-icons) | Lets you copy and save avatars opened in the media viewer (Desktop) |
 
