@@ -580,13 +580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "voice-download"
-version = "1.0.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
 name = "wasm-encoder"
 version = "0.262.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

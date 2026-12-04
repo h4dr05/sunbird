@@ -75,7 +75,6 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`translate`](plugins/translate) | Translates messages from the message menu, or every message in selected channels, using Kagi or Google |
 | [`unsuppress-embeds`](plugins/unsuppress-embeds) | Suppresses or unsuppresses embeds on messages from the message menu |
 | [`view-raw`](plugins/view-raw) | Opens a message's raw text and JSON in a viewer |
-| [`voice-download`](plugins/voice-download) | Opens a voice message's audio in your browser to save it, or copies its link |
 
 **People and servers**
 
